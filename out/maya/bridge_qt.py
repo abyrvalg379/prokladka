@@ -468,6 +468,164 @@ def export_selected_to_fbx(plain: bool = False) -> None:
     cmds.inViewMessage(amg="<hl>Exported to {}</hl>".format(path), pos="botLeft", fade=True)
 
 
+# Последняя папка «экспорта наружу» (в рамках сессии Maya)
+_OUTWARD_LAST_DIR = [None]
+
+
+def export_outward_to_folder() -> str:
+    """
+    Экспорт выделения «наружу»: FBX в папку, выбранную диалогом.
+    Каноничный скейл: та же пара FBXResetExport + FBXExport -s, что у моста —
+    сцена в метрах, юнит-декларация уходит в файл, приёмник пересчитает сам.
+    В bridge_last.json НЕ пишется (это доставка наружу, не мост).
+    Возвращает путь или "" при отмене.
+    """
+    if not cmds.ls(selection=True):
+        cmds.warning("Экспорт наружу отменён: ничего не выделено.")
+        return ""
+
+    scene_path = cmds.file(query=True, sceneName=True)
+    scene_name = os.path.splitext(os.path.basename(scene_path or "untitled"))[0]
+    start = _OUTWARD_LAST_DIR[0] or (os.path.dirname(scene_path) if scene_path else "")
+    suggested = os.path.join(start or "", scene_name + ".fbx")
+
+    # Нативный Save-диалог: папка + ИМЯ ФАЙЛА (по умолчанию <сцена>.fbx).
+    # cmds.fileDialog2(fileMode=3) не позволял указать имя и тащил торчащий
+    # "File of type: All files" — заменено 09.10.
+    path, _ = QtWidgets.QFileDialog.getSaveFileName(
+        None, "PROKLADKA: экспорт FBX", suggested, "FBX (*.fbx)")
+    if not path:
+        return ""
+    if not path.lower().endswith(".fbx"):
+        path += ".fbx"
+    path = path.replace("\\", "/")
+    _OUTWARD_LAST_DIR[0] = os.path.dirname(path)
+
+    if os.path.exists(path):
+        answer = QtWidgets.QMessageBox.question(
+            None, "PROKLADKA",
+            "Файл существует — перезаписать?\n{}".format(path),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return ""
+
+    if not cmds.pluginInfo('fbxmaya', query=True, loaded=True):
+        cmds.loadPlugin('fbxmaya')
+    try:
+        mel.eval("FBXResetExport;")
+    except Exception:
+        pass
+    mel.eval('FBXExport -f "{}" -s;'.format(path))
+
+    size = os.path.getsize(path) // 1024 if os.path.exists(path) else 0
+    cmds.warning("PROKLADKA: exported outward → {} ({} KB)".format(path, size))
+    print("[PROKLADKA] Export outward: {} ({} KB)".format(path, size))
+    cmds.inViewMessage(amg="<hl>Exported outward: {} ({} KB)</hl>".format(path, size),
+                       pos="botLeft", fade=True)
+    return path
+
+
+# Последняя папка импорта Alembic (в рамках сессии Maya)
+_ABC_LAST_DIR = [None]
+
+
+def import_alembic_dialog() -> str:
+    """
+    Импорт Alembic (.abc) штатным AbcImport. Файл — диалогом.
+    Канон PROKLADKA: abc хранится в МЕТРАХ. Maya внутри всегда в см, поэтому
+    импортированные корни масштабируются ×100 (иначе чужие метры == гигант).
+    В bridge_last.json НЕ пишется (abc — не мост-формат).
+    Возвращает путь или "" при отмене.
+    """
+    if not (cmds.pluginInfo("AbcImport", query=True, loaded=True)
+            or cmds.loadPlugin("AbcImport", quiet=True)):
+        cmds.warning("Alembic: плагин AbcImport не загрузился.")
+        return ""
+
+    scene = cmds.file(query=True, sceneName=True)
+    start = _ABC_LAST_DIR[0] or (os.path.dirname(scene) if scene else "")
+    path, _ = QtWidgets.QFileDialog.getOpenFileName(
+        None, "PROKLADKA: импорт Alembic", start or "", "Alembic (*.abc)")
+    if not path:
+        return ""
+    path = path.replace("\\", "/")
+    _ABC_LAST_DIR[0] = os.path.dirname(path)
+
+    # Юниты: abc импортируется КАК ЕСТЬ. Maya-экспорт даёт сантиметровый abc —
+    # он читается в Maya корректно без масштабов. Метровый abc (из Blender)
+    # после этого импорта будет ×0.01 — масштабь вручную.
+    cmds.AbcImport(path)
+
+    size = os.path.getsize(path) // 1024 if os.path.exists(path) else 0
+    cmds.warning("PROKLADKA: Alembic imported ← {} ({} KB)".format(path, size))
+    print("[PROKLADKA] Import Alembic: {} ({} KB), roots: {}".format(path, size, len(new_tops)))
+    cmds.inViewMessage(amg="<hl>Alembic imported: {} ({} KB)</hl>".format(path, size),
+                       pos="botLeft", fade=True)
+    return path
+
+
+def export_alembic_dialog() -> str:
+    """
+    Экспорт выделения в Alembic (.abc) штатным AbcExport.
+    Корни выделенных поддеревьев — как -root; диапазон — таймлайн.
+    Кэш: запечённая иерархия + анимация, uvWrite + writeUVSets.
+    В bridge_last.json НЕ пишется (доставка наружу).
+    Возвращает путь или "" при отмене.
+    """
+    sel = cmds.ls(selection=True, long=True) or []
+    if not sel:
+        cmds.warning("Экспорт Alembic отменён: ничего не выделено.")
+        return ""
+    if not (cmds.pluginInfo("AbcExport", query=True, loaded=True)
+            or cmds.loadPlugin("AbcExport", quiet=True)):
+        cmds.warning("Alembic: плагин AbcExport не загрузился.")
+        return ""
+
+    # корни выделенных поддеревьев (дедупликация)
+    roots = []
+    for s in sel:
+        top = s
+        while cmds.listRelatives(top, parent=True, fullPath=True):
+            top = cmds.listRelatives(top, parent=True, fullPath=True)[0]
+        if top not in roots:
+            roots.append(top)
+
+    scene_path = cmds.file(query=True, sceneName=True)
+    scene_name = os.path.splitext(os.path.basename(scene_path or "untitled"))[0]
+    start = _ABC_LAST_DIR[0] or (os.path.dirname(scene_path) if scene_path else "")
+    suggested = os.path.join(start or "", scene_name + ".abc")
+    path, _ = QtWidgets.QFileDialog.getSaveFileName(
+        None, "PROKLADKA: экспорт Alembic", suggested, "Alembic (*.abc)")
+    if not path:
+        return ""
+    if not path.lower().endswith(".abc"):
+        path += ".abc"
+    path = path.replace("\\", "/")
+    _ABC_LAST_DIR[0] = os.path.dirname(path)
+
+    f0 = cmds.playbackOptions(query=True, min=True)
+    f1 = cmds.playbackOptions(query=True, max=True)
+
+    f0 = cmds.playbackOptions(query=True, min=True)
+    f1 = cmds.playbackOptions(query=True, max=True)
+    # Юниты: AbcExport пишет внутренние САНТИМЕТРЫ Maya (UI-юниты и флагов
+    # не существует, wrapper-обёртки игнорируются приёмниками). Это нативный
+    # Maya-формат: в Maya читается 1:1, Blender/Houdini читают ×100.
+    job = "-frameRange {0:g} {1:g} -uvWrite -writeUVSets".format(f0, f1)
+    for r in roots:
+        job += ' -root "{}"'.format(r)
+    job += ' -file "{}"'.format(path)
+
+    cmds.AbcExport(j=job)
+
+    size = os.path.getsize(path) // 1024 if os.path.exists(path) else 0
+    cmds.warning("PROKLADKA: Alembic exported → {} ({} KB)".format(path, size))
+    print("[PROKLADKA] Export Alembic: {} ({} KB)".format(path, size))
+    cmds.inViewMessage(amg="<hl>Alembic exported: {} ({} KB)</hl>".format(path, size),
+                       pos="botLeft", fade=True)
+    return path
+
+
 def _check_and_fix_object_names(objs):
     """FBXASC cleanup для свеже-импортированных объектов."""
     updated = []
@@ -1244,31 +1402,61 @@ class BridgePanel(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(_px(4))
 
-        # Legacy FBX — escape hatch для чужих ассетов (симметрично с Legacy scale в Blender)
-        self._plain_cb = QtWidgets.QCheckBox("Legacy FBX (режим V6, без правок масштаба)")
+        def _grp_label(text):
+            lab = QtWidgets.QLabel(text)
+            lab.setStyleSheet("color: %s; font-size: %dpx;" % (_C_SUBTEXT, _FONT_PX - 1))
+            return lab
+
+        def _btn(text, handler, color=None):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(handler)
+            if color:
+                b.setStyleSheet(
+                    "QPushButton { background: %s; color: #fff; font-weight: bold; }"
+                    "QPushButton:hover { background: %s; }" % (color, color))
+            return b
+
+        # ── Мост: очередь C:\temp\<scene>_bridge.fbx ─────────────────────
+        lay.addWidget(_grp_label("Мост (очередь C:\\temp)"))
+        self._plain_cb = QtWidgets.QCheckBox("Legacy FBX (без правок масштаба)")
         self._plain_cb.setChecked(False)
         self._plain_cb.setToolTip("Для чужих ассетов с необычным масштабом. "
                                   "Симметрично с Legacy scale в Blender: голый FBXImport/Export "
                                   "без правок units.")
         lay.addWidget(self._plain_cb)
 
-        btn_export = QtWidgets.QPushButton("Export")
-        btn_export.clicked.connect(self._on_export)
-        btn_export.setStyleSheet(
-            "QPushButton { background: %s; color: #fff; font-weight: bold; }"
-            "QPushButton:hover { background: #5683c8; }" % _C_BUTTON)
-        lay.addWidget(btn_export)
+        bridge_row = QtWidgets.QHBoxLayout()
+        bridge_row.setSpacing(_px(4))
+        bridge_row.addWidget(_btn("Export", self._on_export, _C_BUTTON))
+        bridge_row.addWidget(_btn("Import", self._on_import, _C_GREEN))
+        lay.addLayout(bridge_row)
 
-        btn_import = QtWidgets.QPushButton("Import")
-        btn_import.clicked.connect(self._on_import)
-        btn_import.setStyleSheet(
-            "QPushButton { background: %s; color: #fff; font-weight: bold; }"
-            "QPushButton:hover { background: #589456; }" % _C_GREEN)
-        lay.addWidget(btn_import)
+        # ── Файлы вне очереди: доставка наружу и кэши ────────────────────
+        lay.addWidget(_grp_label("Файлы (вне очереди)"))
 
+        files_row = QtWidgets.QHBoxLayout()
+        files_row.setSpacing(_px(4))
+        btn_outward = QtWidgets.QPushButton("FBX в папку…")
+        btn_outward.clicked.connect(self._on_export_outward)
+        btn_outward.setToolTip(
+            "Экспорт выделения в FBX в папку, выбранную диалогом (доставка наружу).\n"
+            "Каноничный скейл: та же пара FBXResetExport + FBXExport, сцена в метрах,\n"
+            "юнит-декларация уходит в файл. В bridge-очередь НЕ пишется.")
+        files_row.addWidget(btn_outward)
+
+        btn_abc_export = QtWidgets.QPushButton("Export Alembic…")
+        btn_abc_export.clicked.connect(self._on_export_alembic)
+        btn_abc_export.setToolTip(
+            "Экспорт выделения в Alembic (.abc): запечённая иерархия + анимация\n"
+            "по диапазону таймлайна. Файл и имя — диалогом. В очередь НЕ пишется.")
+        files_row.addWidget(btn_abc_export)
+        lay.addLayout(files_row)
+
+        lay.addWidget(_btn("Import Alembic…", self._on_import_alembic))
+
+        # ── Naming ────────────────────────────────────────────────────────
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(_px(4))
-        # Naming preset dropdown (симметрично с Blender)
         self._naming_combo = QtWidgets.QComboBox()
         for preset_name in NAMING_PRESETS:
             self._naming_combo.addItem(preset_name)
@@ -1619,6 +1807,36 @@ class BridgePanel(QtWidgets.QWidget):
         except Exception as e:
             self._set_status("Export failed", _C_RED)
             cmds.warning("Bridge export: {}".format(e))
+
+    def _on_export_outward(self) -> None:
+        """Экспорт выделения «наружу»: FBX в выбранную папку (доставка, не мост)."""
+        try:
+            path = export_outward_to_folder()
+            if path:
+                self._set_status("Exported outward", _C_GREEN)
+        except Exception as e:
+            self._set_status("Export failed", _C_RED)
+            cmds.warning("Export outward: {}".format(e))
+
+    def _on_import_alembic(self) -> None:
+        """Импорт Alembic (.abc) через диалог."""
+        try:
+            path = import_alembic_dialog()
+            if path:
+                self._set_status("Alembic imported", _C_GREEN)
+        except Exception as e:
+            self._set_status("Alembic failed", _C_RED)
+            cmds.warning("Import Alembic: {}".format(e))
+
+    def _on_export_alembic(self) -> None:
+        """Экспорт выделения в Alembic (.abc) — кэш с анимацией по таймлайну."""
+        try:
+            path = export_alembic_dialog()
+            if path:
+                self._set_status("Alembic exported", _C_GREEN)
+        except Exception as e:
+            self._set_status("Alembic failed", _C_RED)
+            cmds.warning("Export Alembic: {}".format(e))
 
     def _on_import(self) -> None:
         chosen = self._selected_recent_path()

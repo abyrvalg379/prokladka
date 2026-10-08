@@ -546,60 +546,48 @@ def export_usd(lop_path: str, frame_range: tuple = None) -> str:
 # IMPORT — авто-detect по расширению
 # ════════════════════════════════════════════════════════════════════════════
 
-def _check_and_fix_scale(sop: hou.Node) -> str:
+def _fix_import_scale(geo: hou.Node, sop: hou.Node) -> str:
     """
-    Проверить масштаб импортированной геометрии по bounding box.
-    Houdini = метры (1 unit = 1m).
+    Единая эвристика скейла импорта (Houdini = метры, 1 unit = 1m).
+    По максимальной стороне bbox file-SOP:
+      > 50 units  → вероятно сантиметры → xform 'scale_fix' ×0.01
+      < 0.01      → вероятно километры  → xform 'scale_fix' ×100
+      иначе       → метры, корректно.
 
-    Эвристика по максимальной стороне bbox:
-      > 100 units  → возможно сантиметры → scale 0.01 (auto-fix)
-      < 0.01       → возможно километры  → scale 100 (auto-fix)
-      0.01–100     → метры, корректно
-
+    Создаёт/переиспользует ОДИН xform 'scale_fix' (раньше было две
+    параллельные эвристики с порогами 100 и 50 — дедуплицировано 08.10).
     Возвращает строку-отчёт.
     """
     try:
-        geo = sop.geometry()
-        if geo is None:
+        geo_ = sop.geometry()
+        if geo_ is None:
             return "no geometry"
-        bbox = geo.boundingBox()
+        bbox = geo_.boundingBox()
         size = bbox.sizevec()
         max_dim = max(abs(size[0]), abs(size[1]), abs(size[2]))
 
         if max_dim == 0:
             return "empty bbox"
 
-        # Эвристика масштаба
-        if max_dim > 100:
-            # Слишком большое — вероятно сантиметры, исправить на метры
-            xform = sop.createInputNode(0, 'xform') if False else None
-            # Создать Transform SOP после file SOP
-            parent = sop.parent()
-            transform = parent.createNode('xform', 'scale_fix')
-            transform.setInput(0, sop)
-            transform.parm('scale').set((0.01, 0.01, 0.01))
-            transform.setDisplayFlag(True)
-            transform.setRenderFlag(True)
-            sop.setDisplayFlag(False)
-            sop.setRenderFlag(False)
-            return ("AUTO-FIXED: bbox {} units (likely cm) → applied scale 0.01"
-                    .format(round(max_dim, 1)))
-
+        if max_dim > 50.0:
+            factor = 0.01
+            report = "AUTO-FIXED: bbox {} units (likely cm) → applied scale 0.01"
         elif max_dim < 0.01:
-            # Слишком маленькое — вероятно километры
-            parent = sop.parent()
-            transform = parent.createNode('xform', 'scale_fix')
-            transform.setInput(0, sop)
-            transform.parm('scale').set((100, 100, 100))
-            transform.setDisplayFlag(True)
-            transform.setRenderFlag(True)
-            sop.setDisplayFlag(False)
-            sop.setRenderFlag(False)
-            return ("AUTO-FIXED: bbox {} units (likely km) → applied scale 100"
-                    .format(round(max_dim, 5)))
-
+            factor = 100.0
+            report = "AUTO-FIXED: bbox {} units (likely km) → applied scale 100"
         else:
             return "OK: bbox {} units (meters)".format(round(max_dim, 2))
+
+        xf = geo.node('scale_fix')
+        if xf is None:
+            xf = geo.createNode('xform', 'scale_fix')
+        xf.setInput(0, sop)
+        xf.parm('scale').set((factor, factor, factor))
+        xf.setDisplayFlag(True)
+        xf.setRenderFlag(True)
+        sop.setDisplayFlag(False)
+        sop.setRenderFlag(False)
+        return report.format(round(max_dim, 1) if factor < 1 else round(max_dim, 5))
 
     except Exception as e:
         return "scale check failed: {}".format(e)
@@ -671,20 +659,7 @@ def import_file(path: str, name_hint: str = "") -> hou.Node:
         # Проверка масштаба (только для геометрии, не VDB)
         scale_report = "skipped (vdb)"
         if ext != 'vdb':
-            scale_report = _check_and_fix_scale(sop)
-            # FBX в cm, прочитанный как метры -> гигант: авто-/100
-            try:
-                size = sop.geometry().boundingBox().sizevec()
-                mx = max(abs(size[0]), abs(size[1]), abs(size[2]))
-                if mx > 50.0:
-                    xf = geo.createNode('xform', 'unitfix')
-                    xf.setInput(0, sop)
-                    xf.parm('scale').set(0.01)
-                    xf.setDisplayFlag(True)
-                    xf.setRenderFlag(True)
-                    scale_report += " | auto-scaled /100 (FBX was cm)"
-            except Exception:
-                pass
+            scale_report = _fix_import_scale(geo, sop)
 
         # Показать импорт во вьюпорте: display на сабнете + фрейм камеры
         try:

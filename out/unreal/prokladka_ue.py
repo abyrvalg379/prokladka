@@ -20,6 +20,13 @@ import re
 import json
 import unreal
 
+# Настройки (C:\temp\prokladka_ue_settings.json) — import_scale читается
+# в _make_import_task; значения сохраняются из EUW-панели (SETTINGS-секция).
+try:
+    from . import prokladka_settings as _settings
+except ImportError:
+    import prokladka_settings as _settings
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # КОНСТАНТЫ
@@ -185,12 +192,15 @@ def _make_import_task(fbx_path: str, dest_folder: str, name: str,
     _safe_set(opts, 'import_textures', False)
     _safe_set(opts, 'import_animations', False)
 
+    # Blender метры → UE сантиметры. Множитель берётся из настроек
+    # (SETTINGS-секция EUW-панели → prokladka_ue_settings.json), дефолт ×100.
+    uniform_scale = float(_settings.get("import_scale", 100.0))
+
     if as_skeletal:
         sk = unreal.FbxSkeletalMeshImportData()
         _safe_set(sk, 'import_morph_targets', False)
         _safe_set(sk, 'update_skeleton_reference_pose', False)
-        # Blender метры → UE сантиметры (×100)
-        _safe_set(sk, 'import_uniform_scale', 100.0)
+        _safe_set(sk, 'import_uniform_scale', uniform_scale)
         _safe_set(opts, 'skeletal_mesh_import_data', sk)
         if skeleton is not None:
             _safe_set(opts, 'skeleton', skeleton)
@@ -199,8 +209,7 @@ def _make_import_task(fbx_path: str, dest_folder: str, name: str,
         _safe_set(sm, 'combine_meshes', False)
         _safe_set(sm, 'generate_lightmap_uv', True)   # lightmap UV channel 1
         _safe_set(sm, 'auto_compute_lod_distances', True)
-        # Blender метры → UE сантиметры (×100)
-        _safe_set(sm, 'import_uniform_scale', 100.0)
+        _safe_set(sm, 'import_uniform_scale', uniform_scale)
         _safe_set(opts, 'static_mesh_import_data', sm)
 
     task.set_editor_property('options', opts)

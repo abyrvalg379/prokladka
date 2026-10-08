@@ -3,6 +3,33 @@
 Все заметные изменения PROKLADKA документируются здесь.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.11.0] — 2026-10-08 (трансформ-канон и Alembic)
+
+### Added
+- **Трансформ-пресет** (Blender, панель): Default (meters) / Legacy (cm) — канон юнитов
+  и скейлов для обмена между DCC; управляет global_scale экспорта и импорта
+- **Import Alembic…** (Blender) — импорт .abc с авто-фиксом масштаба: гигантский
+  сантиметровый abc из Maya приходит метрами
+- **Export Alembic… / Import Alembic…** (Maya) — кэш в выбранную папку и импорт .abc
+  штатным AbcExport/AbcImport; в мост-очередь не пишется
+- **Bake Parent Inverse** (Blender) — запекает скрытый matrix_parent_inverse в вершины
+  и каналы; мировые позиции не двигаются
+- **Гварды перед экспортом** (Blender): скрытый parent_inverse и нарушение канона
+  (scale ≠ 1 / ротейшен на мешах) — WARNING со списком объектов
+- **UE**: множитель импорта читается из prokladka_ue_settings.json (раньше был hardcoded)
+- **Houdini**: скейл-эвристики импорта объединены в одну (поведение прежнее)
+
+### Fixed
+- **Экспорт больше не мутирует сцену** — из кнопки экспорта Blender убран
+  transform_apply, который молча обнулял ротейшены групп и правил каналы
+- **Авторство в bl_info** приведено к Maksim Kovalev; терминология референсного
+  бриджа (V6) вычищена из UI, кода и документации
+
+### Changed
+- **Панель Blender переработана**: версия в шапке (PROKLADKA v1.11.0), статус-чип,
+  группы EXPORT/FILES/NAMING, нативные сабпанели, англоязычный UI
+- Blender-манифест 1.10.0 → 1.11.0
+
 ## [1.10.0] — 2026-09-21 (движение ассетов)
 
 ### Added
@@ -97,5 +124,3 @@
 - Plain Scale чекбокс
 - Recent FBX JSON (`bridge_last.json`)
 
-### Based on
-- Оригинальный bridge V6 by Maksim Kovalev

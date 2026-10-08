@@ -32,6 +32,12 @@
 - **Multi-format** — Houdini: FBX/VDB/Alembic/USD
 - **Auto-scale** — Houdini: bbox check + auto-fix; UE: meters→cm ×100
 - **UE import** — Static/Skeletal Mesh + Material Instance из PBR-текстур, dockable панель
+- **Transform preset** — канон юнитов для обмена между DCC: Default (meters) /
+  Legacy (cm); управляет global_scale экспорта и импорта
+- **Bake Parent Inverse** (Blender) — запекает скрытый parent_inverse в вершины
+  и каналы; гвард перед экспортом предупредит о «невидимых» компенсациях
+- **Import Alembic** (Blender) — .abc с авто-фиксом масштаба: сантиметровый кэш
+  из Maya приходит метрами
 - **Legacy scale** — escape hatch для чужих ассетов с необычным масштабом
 - **PBR Texture Assigner** (Maya) — авто-распознавание слотов, UDIM, ACES colorSpace
 - **Hierarchy** — Collection↔Empty, MayaRotate, Loc→Grp
@@ -134,11 +140,6 @@ Custom control shapes переносятся как curve points (DCC-agnostic).
 | Houdini | 20.5+ | Houdini Packages, Python 3.11 |
 | Unreal | 5.6+ | Python Editor Script Plugin |
 | OS | Windows | пути `C:\temp\` хардкожены |
-
-## Благодарности
-
-- **STUKACH** — за визуальный стиль (Blender-dark QSS) и паттерн Qt panel
-- **Maksim Kovalev** — автор оригинального Maya-Blender bridge V6
 
 ## Лицензия
 

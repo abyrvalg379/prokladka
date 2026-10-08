@@ -42,7 +42,7 @@ def _save(doc, out):
     print('saved:', out)
 
 
-doc = ds.new_doc('PROKLADKA', 'User Guide', 'V1.10.0  -  WINDOWS')
+doc = ds.new_doc('PROKLADKA', 'User Guide', 'V1.11.0  -  WINDOWS')
 
 p(doc, 'PROKLADKA is an FBX bridge between Blender, Maya, Houdini and Unreal Engine. The '
        'same asset arrives in every application at the right size, with the right naming and '
@@ -72,6 +72,12 @@ p(doc, 'The receiver rule: an imported asset is always a container with zero pos
        'compensating scales on the object: what you see in the properties is zeros and ones, '
        'while the size lives in the geometry. The rule applies to export as well: object '
        'transforms are baked on the way out.')
+h2(doc, '1.1 Transform preset: units and scales')
+p(doc, 'The panel preset sets the exchange canon: Default (meters) - the asset in real-size '
+       'meters, scale 1.0 at every level; Legacy (cm) - a mode for foreign assets, the FBX '
+       'leaves "as is" with ×0.01/×100 multipliers. Unit conversions of foreign packages '
+       '(0.01/×100) are load-bearing compensations: they can be merged into geometry but '
+       'never reset - otherwise the asset shrinks or blows up.')
 
 h1(doc, '2. Features')
 for b in (
@@ -83,6 +89,9 @@ for b in (
     'Rig Transfer: move a rig via FBX + recipe.json (constraints, control shapes);',
     'Houdini: multi-format FBX / VDB / Alembic / USD, automatic bbox scale check;',
     'Unreal: Static/Skeletal Mesh import, Material Instance from PBR textures, a dockable panel;',
+    'transform preset: Default (meters) / Legacy (cm) - the unit canon for DCC exchange;',
+    'Bake Parent Inverse: bakes the hidden parent_inverse into vertices and channels, worlds stay put;',
+    'Import Alembic (Blender): .abc with automatic scale fix - a centimeter cache from Maya arrives in meters;',
     'Legacy scale: a manual escape hatch for foreign assets with unusual sizes;',
     'Maya: PBR Texture Assigner - automatic slot recognition, UDIM, ACES colorSpace;',
     'hierarchy: Collection and Empty, MayaRotate, Loc -> Grp.',
@@ -144,15 +153,17 @@ for b in (
 h1(doc, '5. Blender: the panel')
 p(doc, 'The PROKLADKA panel in the viewport N-panel:')
 for b in (
-    'Import Bridge FBX - imports the latest file from the export queue; the active naming '
-    'preset runs over the result (the auto-naming switch);',
-    'Recent FBX - the list of recent files with size and time; the panel header shows which '
-    'file will be imported;',
-    'Clear History - empty the export queue (with confirmation);',
-    'Apply Naming - apply the active preset to the selection and the whole child branch, '
-    'idempotently: repeated runs never stack double suffixes;',
-    'Legacy scale - a manual scale multiplier for foreign assets with unusual sizes '
-    '(off by default).',
+    'Export - export the selection to the FBX queue; pre-export guards check the hidden '
+    'parent_inverse and transform canon violations (mesh scale/rotation) and warn with a list;',
+    'Import - import the latest file from the queue; the active naming preset runs over the '
+    'result (the auto-naming switch);',
+    'Bake Parent Inverse - bake the hidden parent_inverse of the selection into vertices and '
+    'channels: "invisible" compensations become honest zeros, worlds stay put;',
+    'Import Alembic - import .abc with automatic scale fix: a centimeter cache from Maya '
+    'arrives in meters;',
+    'Transform preset - Default (meters) for your own assets, Legacy (cm) for foreign ones;',
+    'Recent FBX - the list of recent files; Clear History - cleanup (with confirmation);',
+    'the panel header shows the build version (PROKLADKA v1.11.0) and the asset status chip.',
 ):
     p(doc, b, bullet=True)
 
@@ -167,6 +178,10 @@ for b in (
     'colorSpace;',
     'hierarchy: Collection and Empty, MayaRotate, Loc -> Grp (a switch that turns imported '
     'EMPTYs into locators - enable it only when locators are actually needed);',
+    'Export Alembic - the selection cache to an .abc of your choice (file and folder dialog); '
+    'the range is the timeline, UVs are written;',
+    'Import Alembic - import an .abc via the stock AbcImport; a Maya cache arrives in native '
+    'centimeters 1:1;',
     'History - the export journal with size and time; Clear - queue cleanup.',
 ):
     p(doc, b, bullet=True)
@@ -272,6 +287,10 @@ for t in (
     ('Handing off to Unreal',
      'Export as usual - on the UE side the import applies x100 and the SM_ prefixes. '
      'Materials assemble into instances from PBR textures.'),
+    ('Maya - Blender cache (Alembic)',
+     'Maya: Export Alembic - the selection cache to an .abc. Blender: Import Alembic - the '
+     'centimeter cache arrives in meters. The way back: a Blender abc into Maya via the stock '
+     'Alembic menu (the file is in meters, Maya is in centimeters).'),
     ('Moving a rig',
      'Export the rig and the recipe: FBX carries the geometry and weights, recipe.json '
      'carries the constraints and control shapes. On the receiving side the connections are '
@@ -303,6 +322,12 @@ add_table(doc, [
      'update the build or remove the light from the FBX file before import'),
     ('A Houdini export will not open in Blender', 'ASCII FBX format',
      'PROKLADKA always writes binary FBX - make sure the export ran through the shelf or the node'),
+    ('An Alembic from Maya arrived in Blender as a giant', 'an abc from Maya is in centimeters',
+     'the Import Alembic button on the PROKLADKA panel scales the roots x0.01 automatically; in the stock importer - Scale 0.01'),
+    ('An Alembic from Blender arrived in Maya tiny', 'an abc from Blender is in meters, Maya is in centimeters',
+     'import via the stock Alembic menu or scale x100'),
+    ('Objects have "invisible" rotations in their channels', 'a hidden parent_inverse from parenting',
+     'Bake Parent Inverse on the PROKLADKA panel - the compensations go into the vertices, channels become zeros'),
 ], [4.4, 4.6, 8.0])
 
 _save(doc, OUT)

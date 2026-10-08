@@ -6,7 +6,7 @@ PROKLADKA — FBX-мост между Blender и Maya (стиль STUKACH, namin
 
 Возможности:
   - Экспорт/импорт FBX (C:\\temp\\<scene>_bridge.fbx)
-  - Legacy scale — escape hatch для чужих ассетов (режим V6)
+  - Legacy — escape hatch для чужих ассетов (FBX «как есть»)
   - Naming presets — редактируемые пресеты нейминга (Default, Plain, Unreal, Dots)
   - Collection↔Empty, MayaRotate (нативный transform_apply)
 
@@ -18,20 +18,25 @@ import os
 import sys
 import json
 import time
+import math
 from bpy.props import (BoolProperty, StringProperty, IntProperty,
                        CollectionProperty, PointerProperty, EnumProperty)
 from bpy.types import PropertyGroup, Panel, Operator, UIList, AddonPreferences
 from bpy.utils import register_class, unregister_class
+from mathutils import Matrix, Vector
 
 bl_info = {
     "name": "PROKLADKA",
     "blender": (4, 5, 0),
     "category": "Import-Export",
     "author": "Maksim Kovalev",
-    "version": (1, 9, 0),
-    "description": "FBX-мост между Blender и Maya. Naming presets, transform apply, hierarchy utils.",
+    "version": (1, 11, 0),
+    "description": "FBX bridge between Blender and Maya. Naming presets, transform apply, hierarchy utils.",
     "location": "View3D > Sidebar > PROKLADKA",
 }
+
+# Версия для шапки панели (паттерн STUKACH: bl_label = f"NAME v{_ADDON_VERSION}")
+_ADDON_VERSION = ".".join(str(v) for v in bl_info["version"])
 
 # ---------------------------------------------------------------------------
 # Константы
@@ -119,7 +124,7 @@ class NamingPreset(PropertyGroup):
     name: StringProperty(name="Preset Name", default="Default")
     prefix: StringProperty(
         name="Prefix",
-        description="Добавляется в начало имени (если ещё нет)",
+        description="Added to the name start (if not already there)",
         default="",
     )
     suffix_mesh: StringProperty(name="Mesh Suffix",  default="_geo")
@@ -130,12 +135,12 @@ class NamingPreset(PropertyGroup):
     suffix_control: StringProperty(name="Control Suffix", default="_ctl")
     lowercase: BoolProperty(
         name="Lowercase",
-        description="Привести итоговое имя к нижнему регистру",
+        description="Lowercase the final name",
         default=True,
     )
     dots_to_underscore: BoolProperty(
         name="Dots → Underscore",
-        description="Заменить '.' и пробелы на '_'",
+        description="Replace '.' and spaces with '_'",
         default=True,
     )
 
@@ -289,19 +294,20 @@ def preset_enum_items(self, context):
 # --- FBX Export/Import -----------------------------------------------------
 
 class ExportBridgeOperator(Operator):
-    """Экспорт выделения в C:\\temp\\<scene>_bridge.fbx. rot+scale применяются."""
+    """Export selection to C:\\temp\\<scene>_bridge.fbx. The scene is not mutated,
+    hidden parent_inverse is validated before export."""
     bl_idname = "export_scene.bridge_fbx"
     bl_label  = "Export Selected to Bridge FBX"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         if not context.selected_objects:
-            self.report({'ERROR'}, "Нет выделенных объектов для экспорта.")
+            self.report({'ERROR'}, "Nothing selected for export.")
             context.window_manager.bridge_props.last_status = "ERROR"
             return {'CANCELLED'}
 
         props = context.window_manager.bridge_props
-        legacy = props.legacy_scale
+        preset = get_transform_preset(props.transform_preset)
 
         # ══════════════════════════════════════════════════════════════
         # PRE-EXPORT VALIDATION
@@ -310,8 +316,8 @@ class ExportBridgeOperator(Operator):
         # Предупредить о несохранённой сцене (файл будет untitled_bridge.fbx)
         if not bpy.data.filepath:
             self.report({'WARNING'},
-                        "Сцена НЕ СОХРАНЕНА — экспорт пойдёт в untitled_bridge.fbx. "
-                        "Сохраните сцену (Ctrl+S) для правильного имени файла.")
+                        "Scene is NOT saved — export will go to untitled_bridge.fbx. "
+                        "Save the scene (Ctrl+S) for a proper file name.")
 
         # ── Расширить выделение до детей ────────────────────────────────
         # Если выделен только Empty/группа без мешей — добавить всех детей.
@@ -344,40 +350,47 @@ class ExportBridgeOperator(Operator):
         if not os.path.exists(TEMP_DIRECTORY):
             os.makedirs(TEMP_DIRECTORY)
 
-        # ╀─ Сохранить выделение ПЕРЕД transform_apply ───────────────────
-        saved_selection = set(context.selected_objects)
-        saved_active = context.view_layer.objects.active
-
-        if not legacy:
-            try:
-                if context.mode != 'OBJECT':
-                    bpy.ops.object.mode_set(mode='OBJECT')
-                bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
-            except Exception as e:
-                self.report({'WARNING'}, f"transform_apply пропущен: {e}")
-
-        # ── Восстановить выделение ПОСЛЕ transform_apply ─────────────────
-        bpy.ops.object.select_all(action='DESELECT')
-        restored = 0
-        for obj in saved_selection:
-            try:
-                if obj.name in bpy.data.objects:
-                    obj.select_set(True)
-                    restored += 1
-            except Exception:
-                pass
-        if saved_active and saved_active.name in bpy.data.objects:
-            context.view_layer.objects.active = saved_active
-
-        if restored < expected_total:
+        # ── Гвард: matrix_parent_inverse ────────────────────────────────
+        # У FBX нет скрытых слотов: экспортёр пишет ПОЛНУЮ локальную матрицу
+        # (parent_inverse × каналы). Компенсация, невидимая в N-панели
+        # (парентинг Keep Transform к повёрнутой пустышке), материализуется
+        # у приёмника как обычный ротейшен на объекте. Кейс ТБ-3, 08.10.
+        pi_dirty = []
+        for o in context.selected_objects:
+            eul = o.matrix_parent_inverse.to_euler()
+            if any(abs(a) > 1e-6 for a in eul):
+                pi_dirty.append(o.name)
+        if pi_dirty:
+            shown = ", ".join(pi_dirty[:5]) + ("…" if len(pi_dirty) > 5 else "")
             self.report({'WARNING'},
-                        f"Выделение: {restored}/{expected_total} объектов восстановлено")
+                        f"Hidden parent_inverse (rotation) on: {shown}. "
+                        "It materializes into channels on import — "
+                        "bake it into vertices (data.transform + PI=Identity) "
+                        "or clear it before delivery.")
+
+        # ── Гвард канона: scale и rotation на объектах ──────────────────
+        # Канон: scale 1.0 на всех уровнях, ротейшены — только на пустышках
+        # (рамки). Скейл и ротейшен на МЕШАХ = незапечённые трансформы, у
+        # приёмника будут те же цифры в каналах.
+        canon_dirty = []
+        for o in context.selected_objects:
+            if o.type != 'MESH':
+                continue
+            if max(abs(s - 1) for s in o.scale) > 1e-6:
+                canon_dirty.append(f"{o.name} (scale {[round(s, 3) for s in o.scale]})")
+            elif max(abs(a) for a in o.rotation_euler) > 1e-6:
+                canon_dirty.append(f"{o.name} (rot {', '.join(str(round(math.degrees(a), 1)) + '°' for a in o.rotation_euler)})")
+        if canon_dirty:
+            shown = "; ".join(canon_dirty[:3]) + ("…" if len(canon_dirty) > 3 else "")
+            self.report({'WARNING'},
+                        f"Transform canon violated: {shown}. "
+                        "Bake it (Ctrl+A → All Transforms) or Bake Parent Inverse.")
 
         fbx_filepath = get_fbx_path()
-        global_scale = 0.01 if legacy else 1.0
+        global_scale = preset["export_scale"]
 
         # ══════════════════════════════════════════════════════════════
-        # EXPORT — настройки из референсного V6 (проверено работает)
+        # EXPORT — настройки канона (проверено живыми транспортами B→M, B→H, B→UE)
         # ══════════════════════════════════════════════════════════════
         # НЕ добавлять: axis_forward, axis_up, object_types, use_visible,
         # use_active_collection — эти параметры ломали экспорт
@@ -396,7 +409,7 @@ class ExportBridgeOperator(Operator):
         # ══════════════════════════════════════════════════════════════
 
         if not os.path.exists(fbx_filepath):
-            self.report({'ERROR'}, f"FBX файл не создан: {fbx_filepath}")
+            self.report({'ERROR'}, f"FBX file was not created: {fbx_filepath}")
             props.last_status = "ERROR"
             return {'CANCELLED'}
 
@@ -405,9 +418,9 @@ class ExportBridgeOperator(Operator):
         # КРИТИЧЕСКО: файл почти пустой (< 5 KB) при ожидаемых мешах
         if expected_meshes > 0 and fbx_size < 5120:
             self.report({'ERROR'},
-                        f"FBX подозрительно мал ({fbx_size // 1024} KB) "
-                        f"при {expected_meshes} мешах! Экспорт неполный — "
-                        "файл НЕ добавлен в Recent.")
+                        f"FBX suspiciously small ({fbx_size // 1024} KB) "
+                        f"for {expected_meshes} meshes! Export incomplete — "
+                        "file NOT added to Recent.")
             props.last_status = "ERROR"
             return {'CANCELLED'}
 
@@ -427,8 +440,180 @@ class ExportBridgeOperator(Operator):
         return {'FINISHED'}
 
 
+class BakeParentInverseOperator(Operator):
+    """Bake the hidden matrix_parent_inverse of the selection. Worlds stay put:
+    for meshes PI and channels go into vertices (data.transform), the
+    "parent-rotation / child-PI" sandwich collapses (90 x -90 = I)."""
+    bl_idname = "object.bake_parent_inverse"
+    bl_label = "Bake Parent Inverse"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    EPS = 1e-6
+
+    def execute(self, context):
+        objs = list(context.selected_objects)
+        if not objs:
+            self.report({'ERROR'}, "Nothing to bake: empty selection.")
+            return {'CANCELLED'}
+
+        I4 = Matrix.Identity(4)
+        I3 = Matrix.Identity(3)
+
+        baked_meshes = []
+        sandwich_children, sandwich_parents = [], []
+        merged_empties = []
+
+        for ob in objs:
+            if ob.type == 'MESH':
+                B = ob.matrix_basis.copy()
+                PI = ob.matrix_parent_inverse.copy()
+                if PI != I4 or B != I4:
+                    ob.data.transform(PI @ B)
+                    ob.location = (0, 0, 0)
+                    ob.rotation_euler = (0, 0, 0)
+                    ob.scale = (1, 1, 1)
+                    ob.matrix_parent_inverse = I4
+                    baked_meshes.append(ob.name)
+            elif ob.type == 'EMPTY':
+                PI = ob.matrix_parent_inverse.copy()
+                if PI == I4:
+                    continue
+                par = ob.parent
+                # чистый поворотный сэндвич: скейлы единичные, PI без сдвига,
+                # ротейшены взаимны (90 × −90 = I). Всё прочее (юнит-скейлы
+                # из Max-импорта, сдвиги) — вливается в каналы ребёнка.
+                pure_pair = False
+                if par is not None:
+                    ps = max(abs(s - 1) for s in par.matrix_basis.to_scale()) < self.EPS
+                    cs = max(abs(s - 1) for s in PI.to_scale()) < self.EPS
+                    ct = max(abs(v) for v in PI.to_translation()) < self.EPS
+                    R = par.matrix_basis.to_3x3() @ PI.to_3x3()
+                    rot_cancel = max(abs(a - b) for ra, rb in zip(R, I3) for a, b in zip(ra, rb)) < 1e-4
+                    pure_pair = ps and cs and ct and rot_cancel
+                if pure_pair:
+                    sandwich_children.append(ob)
+                    if par not in sandwich_parents:
+                        sandwich_parents.append(par)
+                else:
+                    ob.matrix_basis = PI @ ob.matrix_basis
+                    ob.matrix_parent_inverse = I4
+                    merged_empties.append(ob.name)
+
+        # защита: схлопывать родителя можно только если ВСЕ его прямые дети
+        # гасятся PI — иначе чистый ребёнок при обнулении родителя уедет.
+        # Неполные сэндвичи не трогаем: их чистые дети вливаются в каналы.
+        safe_parents = []
+        skipped_unsafe = []
+        for par in sandwich_parents:
+            kids = set(par.children)
+            if kids and kids.issubset(set(sandwich_children)):
+                safe_parents.append(par)
+            else:
+                skipped_unsafe.append(par.name)
+                for ch in [k for k in sandwich_children if k.parent == par]:
+                    ch.matrix_basis = ch.matrix_parent_inverse @ ch.matrix_basis
+                    ch.matrix_parent_inverse = I4
+                    merged_empties.append(ch.name)
+        sandwich_parents = safe_parents
+        sandwich_children = [ch for ch in sandwich_children if ch.parent in sandwich_parents]
+
+        # схлопнуть сэндвич: родитель → 0, ребёнок PI → I, каналы ребёнка не трогаем
+        for par in sandwich_parents:
+            if par.rotation_mode == 'QUATERNION':
+                par.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            else:
+                par.rotation_euler = (0.0, 0.0, 0.0)
+        for ch in sandwich_children:
+            ch.matrix_parent_inverse = I4
+
+        # верификация конечного состояния: PI и каналы чисты. Мир сохраняется
+        # по построению: v' = PI @ basis @ v при неизменной родительской цепи,
+        # а matrix_world после запека читать ненадёжно (origin уезжает в
+        # вершины — это и есть цель операции).
+        dirty = []
+        for o in objs:
+            if o.type != 'MESH':
+                continue
+            if o.matrix_parent_inverse != I4 \
+                    or max(abs(v) for v in o.location) > self.EPS \
+                    or max(abs(a) for a in o.rotation_euler) > self.EPS \
+                    or max(abs(s - 1) for s in o.scale) > self.EPS:
+                dirty.append(o.name)
+        if dirty:
+            self.report({'ERROR'},
+                        f"Не удалось обнулить каналы: {dirty[:3]} — Ctrl+Z и сообщи автору.")
+            return {'CANCELLED'}
+
+        parts = []
+        if baked_meshes:
+            parts.append(f"meshes baked: {len(baked_meshes)}")
+        if sandwich_children:
+            parts.append(f"sandwich collapsed: {len(sandwich_children)} pairs")
+        if merged_empties:
+            parts.append(f"PI merged into empty channels: {len(merged_empties)}")
+        if skipped_unsafe:
+            parts.append(f"SANDWICH NOT COLLAPSED under: {', '.join(skipped_unsafe[:3])} "
+                         "(some children have no compensation)")
+        msg = "; ".join(parts) if parts else "All clean — no parent_inverse anywhere."
+        self.report({'WARNING' if (skipped_unsafe) else 'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class ImportAbcOperator(Operator):
+    """Import Alembic (.abc) with auto scale-fix per canon (meters):
+    if the imported world is giant (>50 by max side) — roots ×0.01.
+    abc units depend on the source: Maya writes centimeters, Blender — meters."""
+    bl_idname = "object.bridge_import_abc"
+    bl_label = "Import Alembic"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.abc", options={'HIDDEN'})
+
+    def execute(self, context):
+        if not self.filepath:
+            self.report({'ERROR'}, "No file selected.")
+            return {'CANCELLED'}
+
+        before = set(bpy.data.objects.keys())
+        try:
+            bpy.ops.wm.alembic_import(filepath=self.filepath, scale=1.0)
+        except Exception as e:
+            self.report({'ERROR'}, "Alembic import: {}".format(str(e)[:160]))
+            return {'CANCELLED'}
+
+        context.view_layer.update()
+        new = [o for o in bpy.data.objects if o.name not in before]
+        tops = [o for o in new if o.parent is None or o.parent not in new]
+
+        # Замер по o.dimensions (локальный габарит × scale) — после
+        # alembic-импорта matrix_world бывает стухий даже после update,
+        # а dimensions читается верно (960 у cm-файла из Maya).
+        max_dim = 0.0
+        for o in new:
+            if o.type == 'MESH':
+                max_dim = max(max_dim, max(o.dimensions))
+
+        if max_dim > 50.0:
+            for t in tops:
+                t.scale = tuple(s * 0.01 for s in t.scale)
+            context.view_layer.update()
+            self.report({'WARNING'},
+                        "Giant import (bbox {:.1f}) — roots ×0.01 "
+                        "(the abc was in centimeters, probably from Maya).".format(max_dim))
+
+        meshes = sum(1 for o in new if o.type == 'MESH')
+        self.report({'INFO'}, "Alembic: {} objects ({} meshes) imported.".format(
+            len(new), meshes))
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+
 class ClearRecentOperator(Operator):
-    """Очистить историю экспортов (bridge_last.json)."""
+    """Clear the export history (bridge_last.json)."""
     bl_idname = "bridge.clear_recent"
     bl_label  = "Clear Export History"
     bl_options = {'REGISTER', 'UNDO'}
@@ -449,7 +634,7 @@ class ClearRecentOperator(Operator):
 
 
 class ImportBridgeOperator(Operator):
-    """Импорт FBX текущей сцены."""
+    """Import FBX of the current scene."""
     bl_idname = "import_scene.bridge_fbx"
     bl_label  = "Import Bridge FBX"
     bl_options = {'REGISTER', 'UNDO'}
@@ -462,10 +647,10 @@ class ImportBridgeOperator(Operator):
         fbx_filepath = recent[0] if recent else get_fbx_path()
         if not os.path.exists(fbx_filepath):
             props.last_status = "ERROR"
-            self.report({'ERROR'}, f"Файл не найден: {fbx_filepath}")
+            self.report({'ERROR'}, f"File not found: {fbx_filepath}")
             return {'CANCELLED'}
 
-        global_scale = 100.0 if props.legacy_scale else 1.0
+        global_scale = get_transform_preset(props.transform_preset)["import_scale"]
         before = set(bpy.data.objects.keys())
         try:
             bpy.ops.import_scene.fbx(filepath=fbx_filepath, global_scale=global_scale)
@@ -474,10 +659,10 @@ class ImportBridgeOperator(Operator):
             msg = str(e)
             if "cast_shadow" in msg or "CyclesLightSettings" in msg:
                 self.report({'ERROR'},
-                    "K-Cycles падает на свете из FBX. Убери свет в исходной сцене "
-                    "и переэкспортируй (или обнови K-Cycles).")
+                    "K-Cycles crashes on FBX lights. Remove the light in the source scene "
+                    "and re-export (or update K-Cycles).")
             else:
-                self.report({'ERROR'}, "Импорт не удался: " + msg[:180])
+                self.report({'ERROR'}, "Import failed: " + msg[:180])
             return {'CANCELLED'}
 
         # Правило приёмника: статичные меши -> нода 0/0/1, габариты в мешах
@@ -520,17 +705,17 @@ class ImportBridgeOperator(Operator):
                             named += 1
 
         if named:
-            self.report({'INFO'}, f"Импортирован: {os.path.basename(fbx_filepath)} "
-                                  f"(нейминг '{preset.name}': {named} объектов)")
+            self.report({'INFO'}, f"Imported: {os.path.basename(fbx_filepath)} "
+                                  f"(naming '{preset.name}': {named} objects)")
         else:
-            self.report({'INFO'}, f"Импортирован файл: {fbx_filepath}")
+            self.report({'INFO'}, f"File imported: {fbx_filepath}")
         return {'FINISHED'}
 
 
 # --- Naming ----------------------------------------------------------------
 
 class ApplyNamingPresetOperator(Operator):
-    """Применить активный пресет нейминга к выделению и всей ветке детей."""
+    """Apply the active naming preset to the selection and its child tree."""
     bl_idname = "object.apply_naming_preset"
     bl_label  = "Apply Naming Preset"
     bl_options = {'REGISTER', 'UNDO'}
@@ -539,7 +724,7 @@ class ApplyNamingPresetOperator(Operator):
         props = context.window_manager.bridge_props
         prefs = get_addon_preferences(context)
         if not prefs:
-            self.report({'ERROR'}, "Addon preferences недоступны.")
+            self.report({'ERROR'}, "Addon preferences unavailable.")
             return {'CANCELLED'}
         ensure_default_presets(prefs)
 
@@ -548,7 +733,7 @@ class ApplyNamingPresetOperator(Operator):
         except (ValueError, TypeError):
             idx = 0
         if idx >= len(prefs.presets):
-            self.report({'ERROR'}, "Пресет не найден.")
+            self.report({'ERROR'}, "Preset not found.")
             return {'CANCELLED'}
         preset = prefs.presets[idx]
 
@@ -559,13 +744,13 @@ class ApplyNamingPresetOperator(Operator):
             if new_name != obj.name:
                 obj.name = new_name
                 renamed += 1
-        self.report({'INFO'}, f"Применён '{preset.name}': {renamed} объектов "
-                              f"переименовано (выделение + дети = {len(targets)}).")
+        self.report({'INFO'}, f"Applied '{preset.name}': {renamed} objects "
+                              f"renamed (selection + children = {len(targets)}).")
         return {'FINISHED'}
 
 
 class PresetAddOperator(Operator):
-    """Добавить новый пресет (копия Default)."""
+    """Add a new preset (copy of Default)."""
     bl_idname = "bridge.preset_add"
     bl_label  = "Add Preset"
     bl_options = {'REGISTER', 'UNDO'}
@@ -582,7 +767,7 @@ class PresetAddOperator(Operator):
 
 
 class PresetDuplicateOperator(Operator):
-    """Дублировать активный пресет."""
+    """Duplicate the active preset."""
     bl_idname = "bridge.preset_duplicate"
     bl_label  = "Duplicate Preset"
     bl_options = {'REGISTER', 'UNDO'}
@@ -605,7 +790,7 @@ class PresetDuplicateOperator(Operator):
 
 
 class PresetDeleteOperator(Operator):
-    """Удалить активный пресет."""
+    """Delete the active preset."""
     bl_idname = "bridge.preset_delete"
     bl_label  = "Delete Preset"
     bl_options = {'REGISTER', 'UNDO'}
@@ -626,7 +811,7 @@ class PresetDeleteOperator(Operator):
 
 
 class OpenPresetEditorOperator(Operator):
-    """Открыть редактор пресетов в Preferences аддона."""
+    """Open the preset editor in the addon Preferences."""
     bl_idname = "bridge.open_preset_editor"
     bl_label  = "Edit Presets…"
 
@@ -641,8 +826,8 @@ class OpenPresetEditorOperator(Operator):
 class CollectionToEmptyOperator(Operator):
     bl_idname = "object.collection_to_empty"
     bl_label = "Collection → Empty"
-    bl_description = ("Для каждого выделенного меша, находящегося в коллекции (не в главной), "
-                      "коллекция преобразуется в пустышку. Рекурсивно.")
+    bl_description = ("For each selected mesh inside a collection (not the main one), "
+                      "the collection is converted to an empty. Recursive.")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -654,7 +839,7 @@ class CollectionToEmptyOperator(Operator):
                     if coll != scene_coll:
                         to_process.add(coll)
         if not to_process:
-            self.report({'WARNING'}, "Нет коллекций для конвертации.")
+            self.report({'WARNING'}, "No collections to convert.")
             return {'CANCELLED'}
         top = []
         for coll in to_process:
@@ -669,7 +854,7 @@ class CollectionToEmptyOperator(Operator):
             self._convert(coll, None, scene_coll)
         for obj in context.scene.objects:
             obj.name = obj.name.replace('.', '_')
-        self.report({'INFO'}, "Конвертация коллекций завершена.")
+        self.report({'INFO'}, "Collection conversion finished.")
         return {'FINISHED'}
 
     def _convert(self, coll, parent_empty, scene_coll):
@@ -693,7 +878,7 @@ class CollectionToEmptyOperator(Operator):
 class EmptyToCollectionOperator(Operator):
     bl_idname = "object.empty_to_collection"
     bl_label = "Empty → Collection"
-    bl_description = ("Верхняя пустышка выделенного меша преобразуется в коллекцию. Рекурсивно.")
+    bl_description = ("The top empty of the selected mesh is converted to a collection. Recursive.")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -703,13 +888,13 @@ class EmptyToCollectionOperator(Operator):
             if obj.type == 'MESH' and obj.parent and obj.parent.type == 'EMPTY':
                 to_process.add(self._root(obj))
         if not to_process:
-            self.report({'WARNING'}, "Нет пустышек для конвертации.")
+            self.report({'WARNING'}, "No empties to convert.")
             return {'CANCELLED'}
         for empty_obj in to_process:
             self._convert(empty_obj, None, scene_coll)
         for obj in context.scene.objects:
             obj.name = obj.name.replace('.', '_')
-        self.report({'INFO'}, "Конвертация пустышек завершена.")
+        self.report({'INFO'}, "Empty conversion finished.")
         return {'FINISHED'}
 
     def _root(self, obj):
@@ -738,7 +923,7 @@ class EmptyToCollectionOperator(Operator):
 
 
 class MayaRotateOperator(Operator):
-    """Применить вращение к пустышкам (нативный transform_apply вместо Pies Plus)."""
+    """Apply rotation to empties (native transform_apply instead of Pies Plus)."""
     bl_idname = "object.maya_rotate"
     bl_label = "MayaRotate"
     bl_options = {'REGISTER', 'UNDO'}
@@ -771,7 +956,7 @@ class MayaRotateOperator(Operator):
                     current = current.parent
             elif obj.type == 'EMPTY':
                 proc(obj)
-        self.report({'INFO'}, "Применено вращение к пустышкам.")
+        self.report({'INFO'}, "Rotation applied to empties.")
         return {'FINISHED'}
 
 
@@ -791,6 +976,36 @@ UV_CONVENTIONS = {
     "CUSTOM":  {"primary": None,          "secondary": None,    "label": "Custom"},
 }
 
+# ── Трансформ-пресет: канон юнитов и скейлов для обмена между DCC ────────────
+# Канон: ассет в метрах реального размера, scale 1.0 на всех уровнях, без
+# скрытого matrix_parent_inverse. FBX пишется с декларацией юнитов, приёмники
+# доверяют декларации. Юнит-конверсии чужих DCC (0.01/×100 из Max/Maya) —
+# несущие компенсации: их можно вливать, нельзя сбрасывать.
+# Каждая нога проверена живыми транспортами: B→M, B→H, B→UE.
+#   Blender экспорт: apply_unit_scale=True, global_scale=preset, bake_anim=False
+#   Blender импорт:  global_scale=preset + receiver rule (dims>50 → ×0.01)
+#   Maya:            сцена currentUnit meter + cmds.file (mo=1); экспорт FBXResetExport
+#   Houdini экспорт: filmboxfbx exportkind=0, convertunits=1, prk_bake_xform
+#   UE импорт:       import_uniform_scale=100 (из prokladka_settings.json)
+
+TRANSFORM_PRESETS = {
+    "DEFAULT": {
+        "label": "Default (meters)",
+        "export_scale": 1.0,
+        "import_scale": 1.0,
+    },
+    "LEGACY": {
+        "label": "Legacy (cm)",
+        "export_scale": 0.01,
+        "import_scale": 100.0,
+    },
+}
+
+
+def get_transform_preset(name: str) -> dict:
+    """Активный трансформ-пресет с фолбэком в DEFAULT."""
+    return TRANSFORM_PRESETS.get(name, TRANSFORM_PRESETS["DEFAULT"])
+
 
 def _uv_target_items(self, context):
     """Динамические items для EnumProperty uv_target."""
@@ -801,19 +1016,19 @@ def _uv_target_items(self, context):
 
 
 class BridgeUVRenameOperator(Operator):
-    """Переименовать primary UV layer выделенных мешей под конвенцию."""
+    """Rename the primary UV layer of selected meshes per convention."""
     bl_idname = "object.bridge_uv_rename"
     bl_label = "Apply UV Convention"
     bl_options = {'REGISTER', 'UNDO'}
 
     target: EnumProperty(
         name="Target",
-        description="Целевая конвенция UV имён",
+        description="Target UV naming convention",
         items=_uv_target_items,
     )
     custom_name: StringProperty(
         name="Custom Name",
-        description="Имя для Custom пресета",
+        description="Name for the Custom preset",
         default="",
     )
 
@@ -896,7 +1111,7 @@ class BridgeUVRenameOperator(Operator):
 # ════════════════════════════════════════════════════════════════════════════
 
 class RigExportOperator(Operator):
-    """Экспорт рига в FBX + recipe.json для Maya."""
+    """Export rig to FBX + recipe.json for Maya."""
     bl_idname = "bridge.rig_export"
     bl_label = "Export Rig"
     bl_options = {'REGISTER'}
@@ -941,14 +1156,14 @@ class RigExportOperator(Operator):
 
 
 class RigReconstructOperator(Operator):
-    """Восстановить риг из recipe.json после FBX-импорта."""
+    """Reconstruct the rig from recipe.json after FBX import."""
     bl_idname = "bridge.rig_reconstruct"
     bl_label = "Reconstruct Rig"
     bl_options = {'REGISTER', 'UNDO'}
 
     recipe_path: StringProperty(
         name="Recipe Path",
-        description="Путь к *_rig_recipe.json",
+        description="Path to the *_rig_recipe.json",
         default="",
     )
 
@@ -1047,63 +1262,65 @@ class BRIDGE_UL_Presets(UIList):
 # ════════════════════════════════════════════════════════════════════════════
 
 class BridgeProperties(PropertyGroup):
-    sec_recent_open:    BoolProperty(name="Recent",    default=True)
-    sec_naming_open:    BoolProperty(name="Naming",    default=True)
-    sec_uv_open:        BoolProperty(name="UV",        default=False)
-    sec_hierarchy_open: BoolProperty(name="Hierarchy", default=False)
-    sec_rig_open:       BoolProperty(name="Rig",       default=False)
 
     # Rig Transfer state
     rig_bake_animation: BoolProperty(
         name="Bake Animation",
-        description="Bake animation before export (запечь кривые на bones)",
+        description="Bake animation before export (bake curves on bones)",
         default=False,
     )
     rig_selection_only: BoolProperty(
         name="Selection Only",
-        description="Экспортировать только выделение (иначе вся сцена)",
+        description="Export selection only (otherwise the whole scene)",
         default=False,
     )
 
     # UV Convention state
     uv_target: EnumProperty(
         name="UV Convention",
-        description="Целевая конвенция имён UV layers",
+        description="Target naming convention for UV layers",
         items=[
-            ("MAYA",    "Maya (map1)",        "Переименовать primary UV в map1"),
-            ("BLENDER", "Blender (UVMap)",    "Переименовать primary UV в UVMap"),
-            ("HOUDINI", "Houdini (uv)",       "Переименовать primary UV в uv"),
-            ("UNREAL",  "Unreal (Lightmass)", "Secondary UV → LightmassUV, primary не трогать"),
-            ("CUSTOM",  "Custom",             "Задать своё имя"),
+            ("MAYA",    "Maya (map1)",        "Rename primary UV to map1"),
+            ("BLENDER", "Blender (UVMap)",    "Rename primary UV to UVMap"),
+            ("HOUDINI", "Houdini (uv)",       "Rename primary UV to uv"),
+            ("UNREAL",  "Unreal (Lightmass)", "Secondary UV → LightmassUV, keep primary"),
+            ("CUSTOM",  "Custom",             "Set a custom name"),
         ],
         default="BLENDER",  # дефолт — Blender (мы на его стороне)
     )
     uv_custom_name: StringProperty(
         name="Custom UV Name",
-        description="Имя для Custom пресета",
+        description="Name for the Custom preset",
         default="",
     )
 
-    legacy_scale: BoolProperty(
-        name="Legacy scale",
-        description=("Escape hatch для чужих ассетов с необычным масштабом. "
-                     "ON: режим V6 (global_scale=0.01 при экспорте, 100 при импорте) — "
-                     "масштаб НЕ применяется, FBX уходит «как есть». "
-                     "OFF (по умолчанию): rot+scale применяются, честные метры в FBX."),
-        default=False
+    transform_preset: EnumProperty(
+        name="Transform preset",
+        description=("Unit and scale canon for DCC exchange. "
+                     "Default (meters): export global_scale=1.0, import 1.0 — "
+                     "the asset in real-size meters, scale 1.0 at every level. "
+                     "Legacy (cm): escape hatch for foreign assets — "
+                     "global_scale=0.01 on export, 100 on import, FBX «as is». "
+                     "Unit conversions of foreign DCCs (0.01/×100) are load-bearing "
+                     "compensations: merge them, never reset."),
+        items=(
+            ("DEFAULT", "Default (meters)", "Real-size meters, scale 1.0 — the PROKLADKA canon"),
+            ("LEGACY", "Legacy (cm)", "FBX goes as-is with x0.01/x100 scaling — for foreign assets"),
+        ),
+        default="DEFAULT",
     )
 
     apply_naming_on_import: BoolProperty(
         name="Apply Naming on Import",
-        description=("После импорта сразу применить активный пресет нейминга "
-                     "ко всем новым объектам (включая детей иерархии). "
-                     "Отключи для чужих ассетов, чьи имена трогать нельзя."),
+        description=("After import, immediately apply the active naming preset "
+                     "to all new objects (including hierarchy children). "
+                     "Disable for foreign assets whose names must stay."),
         default=True,
     )
 
     active_preset: EnumProperty(
         name="Preset",
-        description="Активный пресет нейминга",
+        description="Active naming preset",
         items=preset_enum_items,
     )
 
@@ -1116,30 +1333,6 @@ class BridgeProperties(PropertyGroup):
 # ════════════════════════════════════════════════════════════════════════════
 # UI HELPERS (STUKACH-style)
 # ════════════════════════════════════════════════════════════════════════════
-
-_STATUS_ICONS = {
-    "READY":    ("CHECKMARK",     "READY"),
-    "EXPORTED": ("CHECKMARK",     "FBX EXPORTED"),
-    "IMPORTED": ("CHECKMARK",     "FBX IMPORTED"),
-    "WARNING":  ("INFO",          "WARNING"),
-    "ERROR":    ("ERROR",         "ERROR"),
-    "NONE":     ("RADIOBUT_OFF",  "IDLE"),
-}
-
-
-def draw_section(layout, props, open_prop, title, icon, draw_fn):
-    """Collapsible-секция в стиле STUKACH (TRIA + emboss=False)."""
-    is_open = getattr(props, open_prop, False)
-    tria = "TRIA_DOWN" if is_open else "TRIA_RIGHT"
-
-    hdr = layout.row(align=True)
-    hdr.prop(props, open_prop, text="", icon=tria, emboss=False)
-    hdr.label(text=title, icon=icon)
-
-    if is_open:
-        inner = layout.column(align=True)
-        draw_fn(inner)
-
 
 def draw_status_badge(layout, status_key):
     """Compact status badge (аналог STUKACH _draw_score_block)."""
@@ -1158,7 +1351,8 @@ def draw_status_badge(layout, status_key):
 # ════════════════════════════════════════════════════════════════════════════
 
 class BridgePanel(Panel):
-    bl_label = "PROKLADKA"
+    # Версия в шапке — паттерн STUKACH (ui.py: bl_label = f"STUKACH v{_ADDON_VERSION}")
+    bl_label = f"PROKLADKA v{_ADDON_VERSION}"
     bl_idname = "PROKLADKA_PT_bridge_panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -1168,54 +1362,39 @@ class BridgePanel(Panel):
         layout = self.layout
         props = context.window_manager.bridge_props
 
-        # ── Header: PROKLADKA + статус (как Maya) ──────────────────────
-        header = layout.row(align=True)
-        header.scale_y = 0.8
-        header.label(text="PROKLADKA", icon='MODIFIER')
-        header.alignment = 'RIGHT'
+        # ── Статус-чип: ассет + состояние очереди ──────────────────────
+        chip = layout.box()
+        chip.scale_y = 0.9
         status_icon = {"READY": 'CHECKMARK', "EXPORTED": 'CHECKMARK',
                        "IMPORTED": 'CHECKMARK', "ERROR": 'ERROR',
                        "NONE": 'RADIOBUT_OFF'}.get(props.last_status, 'RADIOBUT_OFF')
-        header.label(text=props.last_status, icon=status_icon)
+        row = chip.row(align=True)
+        row.alert = props.last_status == "ERROR"
+        row.label(text=get_scene_asset_name(), icon='FILE_3D')
+        row.alignment = 'RIGHT'
+        row.label(text=props.last_status, icon=status_icon)
 
-        # ── Recent FBX (collapsible, как Maya) ──────────────────────────
-        def _recent_content(inner):
-            recents = _read_recent_fbx()
-            if not recents:
-                hint = inner.row()
-                hint.scale_y = 0.7
-                hint.enabled = False
-                hint.label(text="  (no recent exports)")
-                return
-            for i, path in enumerate(recents[:5]):
-                try:
-                    st = os.stat(path)
-                    info = "  {} | {} KB | {}".format(
-                        os.path.basename(path), max(1, st.st_size // 1024),
-                        time.strftime("%d.%m %H:%M", time.localtime(st.st_mtime)))
-                except Exception:
-                    info = "  " + os.path.basename(path)
-                row = inner.row(align=True)
-                row.scale_y = 0.75
-                row.enabled = False
-                row.label(text=info,
-                          icon='FILE_CACHE' if i == 0 else 'FILE')
-            inner.operator("bridge.clear_recent", text="Clear History", icon='TRASH')
+        # ── Канон юнитов: трансформ-пресет ─────────────────────────────
+        layout.prop(props, "transform_preset", text="")
 
-        draw_section(layout, props, "sec_recent_open", "Recent FBX",
-                     "RECOVER_LAST", _recent_content)
+        # ── EXPORT — мост (очередь C:\temp\<scene>_bridge.fbx) ─────────
+        hdr = layout.row()
+        hdr.scale_y = 0.75
+        hdr.enabled = False
+        hdr.label(text="EXPORT — bridge (queue)", icon='EXPORT')
 
-        # ── IO Buttons (как Maya — не collapsible) ─────────────────────
-        # Export / Import большие кнопки
-        export_row = layout.row(align=True)
-        export_row.scale_y = 1.4
-        export_row.operator("export_scene.bridge_fbx", text="Export", icon='EXPORT')
+        io_row = layout.row(align=True)
+        io_row.scale_y = 1.5
+        io_row.operator("export_scene.bridge_fbx", text="Export", icon='EXPORT')
+        io_row.operator("import_scene.bridge_fbx", text="Import", icon='IMPORT')
 
-        import_row = layout.row(align=True)
-        import_row.scale_y = 1.4
-        import_row.operator("import_scene.bridge_fbx", text="Import", icon='IMPORT')
+        bake = layout.row(align=True)
+        bake.scale_y = 1.1
+        bake.operator("object.bake_parent_inverse", text="Bake Parent Inverse",
+                      icon='MOD_MESHDEFORM')
 
-        # Hint: имя файла
+        layout.prop(props, "apply_naming_on_import", icon='SYNTAX_ON')
+
         hint = layout.row()
         hint.scale_y = 0.7
         hint.enabled = False
@@ -1223,27 +1402,28 @@ class BridgePanel(Panel):
         _target = os.path.basename(_recent[0]) if _recent else f"{get_scene_asset_name()}_bridge.fbx"
         hint.label(text=f"  → {_target}")
 
-        # Флаги импорта: авто-нейминг + legacy scale
-        opts = layout.column(align=True)
-        opts.scale_y = 0.9
-        opts.prop(props, "apply_naming_on_import", icon='SYNTAX_ON')
-        opts.prop(props, "legacy_scale", icon='MOD_OUTLINE')
+        # ── IMPORT — файлы (вне очереди) ───────────────────────────────
+        hdr = layout.row()
+        hdr.scale_y = 0.75
+        hdr.enabled = False
+        hdr.label(text="FILES (out of queue)", icon='FILE')
 
-        # ── Naming (как Maya: dropdown + явная кнопка) ─────────────────
-        naming_label = layout.row()
-        naming_label.scale_y = 0.75
-        naming_label.label(text="Naming preset:", icon='SYNTAX_OFF')
+        files = layout.row(align=True)
+        files.scale_y = 1.2
+        files.operator("object.bridge_import_abc", text="Import Alembic…",
+                       icon='OUTLINER_OB_MESH')
+
+        # ── NAMING ─────────────────────────────────────────────────────
+        hdr = layout.row()
+        hdr.scale_y = 0.75
+        hdr.enabled = False
+        hdr.label(text="NAMING", icon='SYNTAX_ON')
 
         naming_row = layout.row(align=True)
         naming_row.prop(props, "active_preset", text="")
+        naming_row.operator("object.apply_naming_preset", text="Apply Naming",
+                            icon='CHECKMARK')
 
-        # Явная кнопка Apply Naming — полная ширина, видна сразу
-        apply_row = layout.row(align=True)
-        apply_row.scale_y = 1.1
-        apply_row.operator("object.apply_naming_preset",
-                           text="Apply Naming", icon='SYNTAX_ON')
-
-        # Naming hint
         prefs = get_addon_preferences(context)
         if prefs and len(prefs.presets) > 0:
             ensure_default_presets(prefs)
@@ -1263,87 +1443,139 @@ class BridgePanel(Panel):
             except (ValueError, IndexError):
                 pass
 
-        # Edit presets button (компактно)
         edit_row = layout.row(align=True)
         edit_row.scale_y = 0.75
         edit_row.operator("bridge.open_preset_editor", text="Edit Presets…",
                           icon='PREFERENCES')
 
-        # --- UV Convention секция (collapsible) ---
-        def _uv_content(inner):
-            # Dropdown конвенции
-            inner.prop(props, "uv_target", text="")
 
-            # Custom name field — только для CUSTOM
-            if props.uv_target == 'CUSTOM':
-                inner.prop(props, "uv_custom_name", text="", icon='GROUP_UVS')
+class PROKLADKA_PT_recent(Panel):
+    bl_parent_id = "PROKLADKA_PT_bridge_panel"
+    bl_label = "Recent FBX"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'PROKLADKA'
+    bl_options = set()
+    bl_ui_subpanel = True
 
-            # Apply button — передаём активные props в operator через properties
-            op_row = inner.row(align=True)
-            op = op_row.operator("object.bridge_uv_rename", text="Apply UV Convention",
-                                 icon='GROUP_UVS')
-            op.target = props.uv_target
-            op.custom_name = props.uv_custom_name
+    def draw_header(self, context):
+        self.layout.label(icon='RECOVER_LAST')
 
-            # Hint про multi-UV (статичный текст-подсказка, не live)
-            hint = inner.row()
-            hint.scale_y = 0.6
+    def draw(self, context):
+        layout = self.layout
+        recents = _read_recent_fbx()
+        if not recents:
+            hint = layout.row()
+            hint.scale_y = 0.7
             hint.enabled = False
-            hint.label(text="  primary → target · secondary untouched")
+            hint.label(text="  (no recent exports)")
+            return
+        for i, path in enumerate(recents[:5]):
+            try:
+                st = os.stat(path)
+                info = "  {} | {} KB | {}".format(
+                    os.path.basename(path), max(1, st.st_size // 1024),
+                    time.strftime("%d.%m %H:%M", time.localtime(st.st_mtime)))
+            except Exception:
+                info = "  " + os.path.basename(path)
+            row = layout.row(align=True)
+            row.scale_y = 0.75
+            row.enabled = False
+            row.label(text=info, icon='FILE_CACHE' if i == 0 else 'FILE')
+        layout.operator("bridge.clear_recent", text="Clear History", icon='TRASH')
 
-        draw_section(layout, props, "sec_uv_open", "UV",
-                     "GROUP_UVS", _uv_content)
 
-        # --- Hierarchy секция (collapsible) ---
-        def _hierarchy_content(inner):
-            row = inner.row(align=True)
-            row.operator("object.collection_to_empty", text="Coll → Empty",
-                         icon='OUTLINER_OB_EMPTY')
-            row.operator("object.empty_to_collection", text="Empty → Coll",
-                         icon='OUTLINER_COLLECTION')
-            inner.operator("object.maya_rotate", text="MayaRotate",
-                           icon='EMPTY_AXIS')
+class PROKLADKA_PT_uv(Panel):
+    bl_parent_id = "PROKLADKA_PT_bridge_panel"
+    bl_label = "UV"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'PROKLADKA'
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_ui_subpanel = True
 
-        draw_section(layout, props, "sec_hierarchy_open", "Hierarchy",
-                     "OUTLINER", _hierarchy_content)
+    def draw_header(self, context):
+        self.layout.label(icon='GROUP_UVS')
 
-        # --- Rig Transfer секция (collapsible) ---
-        def _rig_content(inner):
-            if not _RIG_AVAILABLE:
-                warn = inner.row()
-                warn.alert = True
-                warn.label(text="Rig modules not available", icon='ERROR')
-                return
+    def draw(self, context):
+        layout = self.layout
+        props = context.window_manager.bridge_props
+        layout.prop(props, "uv_target", text="")
+        if props.uv_target == 'CUSTOM':
+            layout.prop(props, "uv_custom_name", text="", icon='GROUP_UVS')
+        op_row = layout.row(align=True)
+        op = op_row.operator("object.bridge_uv_rename", text="Apply UV Convention",
+                             icon='GROUP_UVS')
+        op.target = props.uv_target
+        op.custom_name = props.uv_custom_name
+        hint = layout.row()
+        hint.scale_y = 0.6
+        hint.enabled = False
+        hint.label(text="  primary → target · secondary untouched")
 
-            # Export block
-            lbl_export = inner.row()
-            lbl_export.label(text="Export rig:", icon='ARMATURE_DATA')
 
-            inner.prop(props, "rig_bake_animation")
-            inner.prop(props, "rig_selection_only")
+class PROKLADKA_PT_hierarchy(Panel):
+    bl_parent_id = "PROKLADKA_PT_bridge_panel"
+    bl_label = "Hierarchy"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'PROKLADKA'
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_ui_subpanel = True
 
-            op_export = inner.operator("bridge.rig_export", text="Export Rig (FBX + Recipe)",
-                                        icon='EXPORT')
-            op_export.bake_animation = props.rig_bake_animation
-            op_export.selection_only = props.rig_selection_only
+    def draw_header(self, context):
+        self.layout.label(icon='OUTLINER')
 
-            # Separator
-            inner.separator()
+    def draw(self, context):
+        layout = self.layout
+        row = layout.row(align=True)
+        row.operator("object.collection_to_empty", text="Coll → Empty",
+                     icon='OUTLINER_OB_EMPTY')
+        row.operator("object.empty_to_collection", text="Empty → Coll",
+                     icon='OUTLINER_COLLECTION')
+        layout.operator("object.maya_rotate", text="MayaRotate", icon='EMPTY_AXIS')
 
-            # Reconstruct block
-            lbl_rec = inner.row()
-            lbl_rec.label(text="Reconstruct rig:", icon='MOD_ARMATURE')
 
-            inner.operator("bridge.rig_reconstruct", text="Load Recipe & Reconstruct",
-                           icon='FILE_REFRESH')
+class PROKLADKA_PT_rig(Panel):
+    bl_parent_id = "PROKLADKA_PT_bridge_panel"
+    bl_label = "Rig Transfer"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'PROKLADKA'
+    bl_options = {'DEFAULT_CLOSED'}
+    bl_ui_subpanel = True
 
-            hint = inner.row()
-            hint.scale_y = 0.6
-            hint.enabled = False
-            hint.label(text="  rebuild constraints + control shapes from JSON")
+    def draw_header(self, context):
+        self.layout.label(icon='ARMATURE_DATA')
 
-        draw_section(layout, props, "sec_rig_open", "Rig Transfer",
-                     "ARMATURE_DATA", _rig_content)
+    def draw(self, context):
+        layout = self.layout
+        props = context.window_manager.bridge_props
+        if not _RIG_AVAILABLE:
+            warn = layout.row()
+            warn.alert = True
+            warn.label(text="Rig modules not available", icon='ERROR')
+            return
+
+        lbl = layout.row()
+        lbl.label(text="Export rig:", icon='ARMATURE_DATA')
+        layout.prop(props, "rig_bake_animation")
+        layout.prop(props, "rig_selection_only")
+        op_export = layout.operator("bridge.rig_export",
+                                    text="Export Rig (FBX + Recipe)", icon='EXPORT')
+        op_export.bake_animation = props.rig_bake_animation
+        op_export.selection_only = props.rig_selection_only
+
+        layout.separator()
+
+        lbl = layout.row()
+        lbl.label(text="Reconstruct rig:", icon='MOD_ARMATURE')
+        layout.operator("bridge.rig_reconstruct", text="Load Recipe & Reconstruct",
+                        icon='FILE_REFRESH')
+        hint = layout.row()
+        hint.scale_y = 0.6
+        hint.enabled = False
+        hint.label(text="  rebuild constraints + control shapes from JSON")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1356,6 +1588,8 @@ _classes = (
     BridgePreferences,
     BRIDGE_UL_Presets,
     ExportBridgeOperator,
+    BakeParentInverseOperator,
+    ImportAbcOperator,
     ImportBridgeOperator,
     ClearRecentOperator,
     ApplyNamingPresetOperator,
@@ -1370,6 +1604,10 @@ _classes = (
     RigExportOperator,
     RigReconstructOperator,
     BridgePanel,
+    PROKLADKA_PT_recent,
+    PROKLADKA_PT_uv,
+    PROKLADKA_PT_hierarchy,
+    PROKLADKA_PT_rig,
 )
 
 
