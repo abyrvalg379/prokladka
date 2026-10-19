@@ -28,7 +28,8 @@ Usage:
   Drag&drop this file into Maya viewport, or run in Script Editor:
     exec(open(r"C:/path/to/install_prokladka.py").read())
 
-Installs to: <maya scripts dir>/prokladka/ + shelf button on Custom shelf.
+Installs to: <maya scripts dir>/prokladka/ + shelf button on Custom shelf
++ userSetup.py shelf guard (auto-restore button at every Maya start).
 Built by build_maya_installer.py — do not edit payload by hand.
 """
 import os
@@ -47,6 +48,68 @@ _DST = os.path.join(_SCRIPTS_DIR, "prokladka")
 _ICONS_DIR = os.path.join(os.path.dirname(_SCRIPTS_DIR), "prefs", "icons")
 _ICON_NAME = "prokladka_shelf_logo.png"
 _ICON_B64 = _PAYLOAD.get("_icon", "")
+
+_GUARD_BEGIN = "# >>> PROKLADKA shelf guard >>>"
+_GUARD_END = "# <<< PROKLADKA shelf guard <<<"
+
+# Блок, вшиваемый в userSetup.py: при каждом старте Maya пересоздаёт кнопку
+# PROKLADKA, если шельф её потерял (Maya переписывает shelf_Custom.mel при
+# закрытии из памяти сессии). Повторная установка заменяет блок по маркерам,
+# существующая кнопка не дублируется. Без фигурных скобок внутри — шаблон
+# инсталлятора собирается через str.format.
+_GUARD_TEMPLATE = _GUARD_BEGIN + """
+def _prokladka_shelf_guard():
+    import os
+    import maya.cmds as cmds
+    try:
+        if not cmds.shelfLayout("Custom", exists=True):
+            cmds.shelfLayout("Custom", parent="ShelfLayout")
+        for btn in (cmds.shelfLayout("Custom", query=True, childArray=True) or []):
+            if (cmds.shelfButton(btn, exists=True)
+                    and cmds.shelfButton(btn, query=True, label=True) == "PROKLADKA"):
+                return
+        base = cmds.internalVar(userScriptDir=True).rstrip("/")
+        icon = "prokladka_shelf_logo.png"
+        if not os.path.exists(os.path.join(os.path.dirname(base), "prefs", "icons", icon)):
+            icon = "commandButton.png"
+        cmd = %s
+        cmds.shelfButton(parent="Custom", label="PROKLADKA",
+                         annotation="PROKLADKA - FBX bridge Blender<->Maya + Rig Transfer",
+                         image=icon, image1=icon, command=cmd, sourceType="python")
+    except Exception:
+        pass
+
+try:
+    import maya.utils
+    maya.utils.executeDeferred(_prokladka_shelf_guard)
+except Exception:
+    pass
+""" + _GUARD_END
+
+
+def _patch_user_setup(cmd, results):
+    """Вшить shelf-guard в userSetup.py (замена блока по маркерам)."""
+    us_path = os.path.join(_SCRIPTS_DIR, "userSetup.py")
+    guard = _GUARD_TEMPLATE % repr(cmd)
+    try:
+        if os.path.exists(us_path):
+            with open(us_path, "r", encoding="utf-8") as f:
+                src = f.read()
+        else:
+            src = ""
+        start = src.find(_GUARD_BEGIN)
+        if start != -1 and src.find(_GUARD_END, start) != -1:
+            end = src.find(_GUARD_END, start)
+            src = src[:start] + guard + src[end + len(_GUARD_END):]
+        elif src:
+            src = src.rstrip() + "\\n\\n\\n" + guard
+        else:
+            src = guard + "\\n"
+        with open(us_path, "w", encoding="utf-8") as f:
+            f.write(src)
+        results.append(("userSetup.py", "shelf guard installed"))
+    except Exception as e:
+        results.append(("userSetup.py", "FAILED: %s" % e))
 
 
 def install():
@@ -101,6 +164,9 @@ def install():
         annotation="PROKLADKA - FBX bridge Blender<->Maya + Rig Transfer",
         image=icon, image1=icon, command=cmd, sourceType="python")
     results.append(("shelf button", "Custom shelf (restart Maya to see it)"))
+
+    # 4. userSetup.py — shelf guard (авто-рестарт кнопки при каждом старте Maya)
+    _patch_user_setup(cmd, results)
 
     msg = "PROKLADKA installed!\\n\\n" + "\\n".join(
         "  {{}}: {{}}".format(k, v) for k, v in results)
