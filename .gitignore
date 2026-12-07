@@ -13,3 +13,5 @@ Thumbs.db
 work/prokladka/
 work/iso_prefs/
 work/test_naming_bg.py
+# Manual generator intermediates
+*.h1.json

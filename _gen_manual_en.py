@@ -42,7 +42,7 @@ def _save(doc, out):
     print('saved:', out)
 
 
-doc = ds.new_doc('PROKLADKA', 'User Guide', 'V1.11.0  -  WINDOWS')
+doc = ds.new_doc('PROKLADKA', 'User Guide', 'V1.11.1  -  WINDOWS')
 
 p(doc, 'PROKLADKA is an FBX bridge between Blender, Maya, Houdini and Unreal Engine. The '
        'same asset arrives in every application at the right size, with the right naming and '
@@ -163,7 +163,7 @@ for b in (
     'arrives in meters;',
     'Transform preset - Default (meters) for your own assets, Legacy (cm) for foreign ones;',
     'Recent FBX - the list of recent files; Clear History - cleanup (with confirmation);',
-    'the panel header shows the build version (PROKLADKA v1.11.0) and the asset status chip.',
+    'the panel header shows the build version (PROKLADKA v1.11.1) and the asset status chip.',
 ):
     p(doc, b, bullet=True)
 

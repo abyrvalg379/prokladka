@@ -43,7 +43,7 @@ def _save(doc, out):
     print('saved:', out)
 
 
-doc = ds.new_doc('PROKLADKA', 'Руководство пользователя', 'V1.11.0  -  WINDOWS')
+doc = ds.new_doc('PROKLADKA', 'Руководство пользователя', 'V1.11.1  -  WINDOWS')
 
 p(doc, 'PROKLADKA - FBX-мост между Blender, Maya, Houdini и Unreal Engine. Один и тот же '
        'ассет приезжает в каждое приложение правильного размера, с правильным неймингом и '
@@ -161,7 +161,7 @@ for b in (
     'приезжает метрами;',
     'Transform preset - Default (meters) для своих ассетов, Legacy (cm) для чужих;',
     'Recent FBX - список последних файлов; Clear History - очистка (с подтверждением);',
-    'в шапке панели - версия сборки (PROKLADKA v1.11.0) и статус-чип ассета.',
+    'в шапке панели - версия сборки (PROKLADKA v1.11.1) и статус-чип ассета.',
 ):
     p(doc, b, bullet=True)
 

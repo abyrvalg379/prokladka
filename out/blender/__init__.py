@@ -30,7 +30,7 @@ bl_info = {
     "blender": (4, 5, 0),
     "category": "Import-Export",
     "author": "Maksim Kovalev",
-    "version": (1, 11, 0),
+    "version": (1, 11, 1),
     "description": "FBX bridge between Blender and Maya. Naming presets, transform apply, hierarchy utils.",
     "location": "View3D > Sidebar > PROKLADKA",
 }
