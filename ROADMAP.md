@@ -1,7 +1,9 @@
 # PROKLADKA — Roadmap
 
-> Статус на 2026-08-30. Версии сторон: Blender 1.9.0, Maya 1.9.x, Houdini 1.9.1, UE 2.0.0.
-> Репозиторий локальный (main) — на GitHub ещё не запушен.
+> Статус на 2026-12-16. Версия 1.12.0: Blender 1.12.0 (Extension), Maya 1.12.0,
+> Houdini 1.9.1, UE 2.0.0.
+> Репозиторий публичный: github.com/abyrvalg379/prokladka — релизы v1.10.0,
+> v1.11.0, v1.11.1, v1.12.0 (актуальный).
 
 ---
 
@@ -42,8 +44,8 @@
 
 ## Этап 1 — Публикация (GitHub)
 
-- [ ] Пуш на `abyrvalg379/prokladka` (публичный / приватный — решить)
-- [ ] Release: теги + прикреплённые артефакты (prokladka.zip и т.п.)
+- [x] Пуш на `abyrvalg379/prokladka` (публичный)
+- [x] Release: теги + прикреплённые артефакты (prokladka.zip, мануалы RU/EN)
 - [ ] README в подачу «как у топов»: боль → one click → буллеты → GIF
       (записать GIF: клик по полке Houdini, drag&drop в Maya) — референс: blendini.xyz
 - [ ] Скриншоты всех 4 UI в README

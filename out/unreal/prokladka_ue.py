@@ -160,6 +160,83 @@ def _sync_browser_to_folder(folder_path: str) -> None:
         pass
 
 
+def _replace_existing_asset(old_path: str, new_path: str) -> bool:
+    """Заменить существующий целевой ассет свежеимпортированным (old_path → new_path).
+
+    Повторный импорт того же FBX: сырьё приходит с исходными именами (bolts),
+    а целевой SM_Bolts уже есть. Чтобы не плодить дубли: старый SM_Bolts уводим
+    во временное имя, сырьё переименовываем в SM_Bolts, акторы уровня, ссылавшиеся
+    на старый объект, переводим на новый, временный ассет удаляем.
+    Возвращает True при успехе.
+    """
+    eas = unreal.EditorAssetLibrary
+    tmp_path = new_path + "__preimport"
+    try:
+        if _does_asset_exist(tmp_path):
+            eas.delete_asset(tmp_path)
+        if not _rename_asset(new_path, tmp_path):
+            return False
+        if not _rename_asset(old_path, new_path):
+            _rename_asset(tmp_path, new_path)  # откат
+            return False
+        new_asset = eas.load_asset(new_path)
+        old_asset = eas.load_asset(tmp_path)
+
+        # Переназначить акторы уровня со старого объекта на новый
+        relinked = 0
+        try:
+            sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+            actors = list(sub.get_all_level_actors()) if sub is not None else []
+        except Exception:
+            actors = []
+        old_pn = str(old_asset.get_path_name()) if old_asset is not None else ""
+        for a in actors:
+            try:
+                comps = a.get_components_by_class(unreal.StaticMeshComponent) or []
+            except Exception:
+                comps = []
+            for c in comps or []:
+                try:
+                    sm = c.get_editor_property("static_mesh")
+                except Exception:
+                    sm = None
+                if sm is None:
+                    continue
+                try:
+                    same = (str(sm.get_path_name()) == old_pn)
+                except Exception:
+                    same = False
+                if not same:
+                    continue
+                ok_set = False
+                try:
+                    c.set_static_mesh(new_asset)
+                    ok_set = True
+                except Exception:
+                    pass
+                if not ok_set:
+                    try:
+                        c.set_editor_property("static_mesh", new_asset)
+                        ok_set = True
+                    except Exception:
+                        pass
+                if ok_set:
+                    relinked += 1
+        try:
+            eas.delete_asset(tmp_path)
+        except Exception:
+            pass
+        unreal.log("[PROKLADKA] replaced existing {} (relinked {} actors)".format(new_path, relinked))
+        return True
+    except Exception as e:
+        unreal.log_warning("[PROKLADKA] replace {} failed: {}".format(new_path, e))
+        try:
+            _rename_asset(tmp_path, new_path)
+        except Exception:
+            pass
+        return False
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # FBX IMPORT
 # ════════════════════════════════════════════════════════════════════════════
@@ -170,6 +247,43 @@ def _safe_set(obj, prop, value):
         obj.set_editor_property(prop, value)
     except Exception:
         pass
+
+
+def _fbx_creator(fbx_path: str) -> str:
+    """Строка Creator из заголовка FBX ('Blender ...', 'FBX SDK ...' / Maya)."""
+    try:
+        with open(fbx_path, "rb") as fh:
+            head = fh.read(65536)
+    except Exception:
+        return ""
+    idx = head.find(b"Creator")
+    if idx < 0:
+        return ""
+    p = idx + len("Creator")
+    # Бинарный FBX: 'Creator' + 'S' + uint32 длина + строка
+    if head[p:p + 1] == b"S":
+        ln = int.from_bytes(head[p + 1:p + 5], "little")
+        if 0 < ln <= 512:
+            return head[p + 5:p + 5 + ln].decode("utf-8", "replace")
+    return ""
+
+
+def _import_uniform_scale(fbx_path: str) -> float:
+    """
+    Множитель import_uniform_scale: сколько сантиметров UE на единицу FBX.
+
+    Blender FBX пишет числовую геометрию в МЕТРАХ (×100 → см).
+    Maya (FBX SDK) пишет геометрию уже в САНТИМЕТРАХ (×1; иначе ×100 лишний).
+    Настройка import_scale (дефолт 100) — базовый множитель «метры→см»;
+    для Maya делим его на 100. Неизвестный creator — старое поведение.
+    """
+    user_scale = float(_settings.get("import_scale", 100.0))
+    creator = _fbx_creator(fbx_path).lower()
+    if "blender" in creator:
+        return user_scale
+    if "fbx sdk" in creator or "maya" in creator:
+        return user_scale / 100.0
+    return user_scale
 
 
 def _make_import_task(fbx_path: str, dest_folder: str, name: str,
@@ -192,9 +306,9 @@ def _make_import_task(fbx_path: str, dest_folder: str, name: str,
     _safe_set(opts, 'import_textures', False)
     _safe_set(opts, 'import_animations', False)
 
-    # Blender метры → UE сантиметры. Множитель берётся из настроек
-    # (SETTINGS-секция EUW-панели → prokladka_ue_settings.json), дефолт ×100.
-    uniform_scale = float(_settings.get("import_scale", 100.0))
+    # Единицы FBX: Blender — метры (×100 → см UE), Maya/FBX SDK — уже см (×1).
+    # Настройка import_scale (дефолт 100, EUW-панель) — базовый множитель м→см.
+    uniform_scale = _import_uniform_scale(fbx_path)
 
     if as_skeletal:
         sk = unreal.FbxSkeletalMeshImportData()
@@ -424,14 +538,17 @@ def apply_ue_naming(asset_path: str, asset_type: str) -> str:
     PascalCase для имени. Возвращает новый путь.
     """
     parts = asset_path.split("/")
-    old_name = parts[-1]
+    # imported_object_paths приходит как package.object ("frame_1.frame_1") —
+    # имя ассета = часть до точки (иначе PascalCase удваивал имя).
+    old_name = parts[-1].split(".", 1)[0]
+    old_path = "/".join(parts[:-1] + [old_name])
     prefix = PREFIX.get(asset_type, "")
     if not prefix:
-        return asset_path
+        return old_path
 
     # Если уже правильно назван — не трогаем
     if old_name.startswith(prefix):
-        return asset_path
+        return old_path
 
     # Для текстур: keep slot info, добавить префикс
     if asset_type == "texture":
@@ -449,15 +566,17 @@ def apply_ue_naming(asset_path: str, asset_type: str) -> str:
         new_name = prefix + _to_pascal_case(base)
 
     new_path = "/".join(parts[:-1] + [new_name])
-    if new_path == asset_path:
-        return asset_path
+    if new_path == old_path:
+        return old_path
     if _does_asset_exist(new_path):
+        if _replace_existing_asset(old_path, new_path):
+            return new_path
         unreal.log("[PROKLADKA] {} already exists, keeping original".format(new_path))
-        return asset_path
+        return old_path
 
-    if _rename_asset(asset_path, new_path):
+    if _rename_asset(old_path, new_path):
         return new_path
-    return asset_path
+    return old_path
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -571,6 +690,68 @@ def process_bridge_import(fbx_path: str,
 # UI — popup + file picker
 # ════════════════════════════════════════════════════════════════════════════
 
+def pick_fbx_file(title: str = "Select FBX") -> str:
+    """Win32-диалог выбора FBX через ctypes.
+
+    В UE 5.7 Python API нет unreal.EditorDialog.open_file (у UEditorDialogLibrary
+    только show_message / show_suppressable_warning_dialog / show_object_details_view),
+    поэтому зовём comdlg32!GetOpenFileNameW напрямую. Возвращает путь или ''.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class OPENFILENAMEW(ctypes.Structure):
+            _fields_ = [
+                ("lStructSize", wintypes.DWORD),
+                ("hwndOwner", wintypes.HWND),
+                ("hInstance", wintypes.HINSTANCE),
+                ("lpstrFilter", wintypes.LPCWSTR),
+                ("lpstrCustomFilter", wintypes.LPWSTR),
+                ("nMaxCustFilter", wintypes.DWORD),
+                ("nFilterIndex", wintypes.DWORD),
+                ("lpstrFile", wintypes.LPWSTR),
+                ("nMaxFile", wintypes.DWORD),
+                ("lpstrFileTitle", wintypes.LPWSTR),
+                ("nMaxFileTitle", wintypes.DWORD),
+                ("lpstrInitialDir", wintypes.LPCWSTR),
+                ("lpstrTitle", wintypes.LPCWSTR),
+                ("Flags", wintypes.DWORD),
+                ("nFileOffset", wintypes.WORD),
+                ("nFileExtension", wintypes.WORD),
+                ("lpstrDefExt", wintypes.LPCWSTR),
+                ("lCustData", wintypes.LPARAM),
+                ("lpfnHook", wintypes.LPVOID),
+                ("lpTemplateName", wintypes.LPCWSTR),
+                ("pvReserved", wintypes.LPVOID),
+                ("dwReserved", wintypes.DWORD),
+                ("FlagsEx", wintypes.DWORD),
+            ]
+
+        OFN_FILEMUSTEXIST = 0x00001000
+        OFN_PATHMUSTEXIST = 0x00000800
+        OFN_EXPLORER = 0x00080000
+        OFN_NOCHANGEDIR = 0x00000008
+
+        buf = ctypes.create_unicode_buffer(1024)
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.lpstrFilter = "FBX files (*.fbx)\0*.fbx\0All files (*.*)\0*.*\0\0"
+        ofn.nFilterIndex = 1
+        ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+        ofn.nMaxFile = len(buf)
+        ofn.lpstrTitle = title
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR
+        ofn.lpstrDefExt = "fbx"
+        ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+        if not ok:
+            return ""
+        return buf.value or ""
+    except Exception as e:
+        unreal.log_warning("[PROKLADKA] file dialog failed: {}".format(e))
+        return ""
+
+
 def _pick_fbx_dialog() -> str:
     """Показать popup выбора FBX. Возвращает путь или ''."""
     recent = read_recent_fbx()
@@ -597,12 +778,7 @@ def _pick_fbx_dialog() -> str:
 
     if result == "Choose FBX...":
         # Открыть file picker
-        try:
-            path = unreal.EditorDialog.open_file("Select FBX", "FBX (*.fbx)|*.fbx", False)
-            return path or ""
-        except Exception as e:
-            unreal.log_warning("[PROKLADKA] file picker error: {}".format(e))
-            return ""
+        return pick_fbx_file("Select FBX")
     elif result == "Cancel" or not result:
         return ""
 
@@ -611,10 +787,7 @@ def _pick_fbx_dialog() -> str:
         return recent[0]
 
     # Нет recent → file picker
-    try:
-        return unreal.EditorDialog.open_file("Select FBX", "FBX (*.fbx)|*.fbx", False) or ""
-    except Exception:
-        return ""
+    return pick_fbx_file("Select FBX")
 
 
 def _pick_mesh_type_dialog() -> str:
@@ -671,53 +844,75 @@ def _make_entry(name, label, tooltip, command) -> unreal.ToolMenuEntry:
     return entry
 
 
+def _add_prokladka_entries(submenu) -> None:
+    """Добавить пункты Open Panel / Import Bridge FBX / Settings Folder в меню."""
+    submenu.add_menu_entry(_SECTION_NAME, _make_entry(
+        "ProkladkaOpenPanel", "Open Panel",
+        "Open PROKLADKA dockable panel (Editor Utility Widget)",
+        "import prokladka; prokladka.open_panel()"))
+    submenu.add_menu_entry(_SECTION_NAME, _make_entry(
+        "ProkladkaImportBridge", "Import Bridge FBX",
+        "Import FBX from Blender/Maya PROKLADKA bridge (popup flow)",
+        "import prokladka; prokladka.run_import_dialog()"))
+    submenu.add_menu_entry(_SECTION_NAME, _make_entry(
+        "ProkladkaSettingsFolder", "Settings Folder",
+        "Open C:/temp (settings + bridge_last.json)",
+        "import os; os.startfile(r'C:\\temp')"))
+
+
 def register_menu(menu_action_script: str = "") -> bool:
     """
-    Регистрация подменю Window → PROKLADKA:
-      Open Panel / Import Bridge FBX / Settings Folder.
+    Регистрация UI-меню PROKLADKA:
+      - верхнее меню PROKLADKA в главной строке меню (после Help);
+      - Window → PROKLADKA (первой секцией в меню Window);
+      - пункты Open Panel / Import Bridge FBX / Settings Folder.
     Возвращает True при успехе.
     """
+    ok = False
     try:
         menus = unreal.ToolMenus.get()
+
+        # 1) Верхнее меню PROKLADKA в главной строке меню Level Editor
+        try:
+            main_menu = menus.find_menu("LevelEditor.MainMenu")
+            if main_menu:
+                top_submenu = main_menu.add_sub_menu(
+                    _MENU_OWNER, _SECTION_NAME, "PROKLADKA", "PROKLADKA",
+                    "PROKLADKA FBX Bridge (Blender/Maya/Houdini → UE)")
+                if top_submenu:
+                    _add_prokladka_entries(top_submenu)
+                    ok = True
+        except Exception as e:
+            unreal.log_warning("[PROKLADKA] top menu failed: {}".format(e))
+
+        # 2) Window → PROKLADKA
         window_menu = menus.find_menu(_WINDOW_MENU)
         if not window_menu:
             window_menu = menus.extend_menu(_WINDOW_MENU)
-        if not window_menu:
+        if window_menu:
+            try:
+                submenu = window_menu.add_sub_menu(
+                    _MENU_OWNER, _SECTION_NAME, "PROKLADKA", "PROKLADKA",
+                    "PROKLADKA FBX Bridge (Blender/Maya/Houdini → UE)")
+            except Exception:
+                submenu = menus.find_menu(_WINDOW_MENU + ".PROKLADKA")
+            if submenu:
+                _add_prokladka_entries(submenu)
+                ok = True
+            # Секцию PROKLADKA — в начало Window, чтобы её было видно сразу
+            try:
+                menus.set_section_position(
+                    _WINDOW_MENU, _SECTION_NAME, "",
+                    unreal.ToolMenuInsertType.FIRST)
+            except Exception as e:
+                unreal.log_warning("[PROKLADKA] set_section_position failed: {}".format(e))
+        else:
             unreal.log_warning("[PROKLADKA] Window menu not found")
-            return False
-
-        # Подменю PROKLADKA (если уже есть — переиспользуем)
-        try:
-            submenu = window_menu.add_sub_menu(
-                _MENU_OWNER,           # owner
-                _SECTION_NAME,         # section
-                "PROKLADKA",           # имя подменю
-                "PROKLADKA",           # label
-                "PROKLADKA FBX Bridge (Blender/Maya/Houdini → UE)",
-            )
-        except Exception:
-            submenu = menus.find_menu(_WINDOW_MENU + ".PROKLADKA")
-
-        if not submenu:
-            unreal.log_warning("[PROKLADKA] submenu creation failed")
-            return False
-
-        submenu.add_menu_entry(_SECTION_NAME, _make_entry(
-            "ProkladkaOpenPanel", "Open Panel",
-            "Open PROKLADKA dockable panel (Editor Utility Widget)",
-            "import prokladka; prokladka.open_panel()"))
-        submenu.add_menu_entry(_SECTION_NAME, _make_entry(
-            "ProkladkaImportBridge", "Import Bridge FBX",
-            "Import FBX from Blender/Maya PROKLADKA bridge (popup flow)",
-            "import prokladka; prokladka.run_import_dialog()"))
-        submenu.add_menu_entry(_SECTION_NAME, _make_entry(
-            "ProkladkaSettingsFolder", "Settings Folder",
-            "Open C:/temp (settings + bridge_last.json)",
-            "import os; os.startfile(r'C:\\temp')"))
 
         menus.refresh_all_widgets()
-        unreal.log("[PROKLADKA] Window → PROKLADKA submenu registered")
-        return True
+        if ok:
+            unreal.log("[PROKLADKA] menu registered (main menu bar + Window)")
+        return ok
 
     except Exception as e:
         unreal.log_warning("[PROKLADKA] Menu registration failed: {}".format(e))
@@ -744,11 +939,6 @@ def register_toolbar() -> bool:
             string="import prokladka; prokladka.open_panel()",
             custom_type=unreal.Name(""),
         )
-        # Иконка опциональна — без неё UE покажет label
-        try:
-            entry.set_icon("PlayWorld", "PlayWorld.Enter")
-        except Exception:
-            pass
 
         for menu_name in _TOOLBAR_CANDIDATES:
             toolbar = menus.find_menu(menu_name)
@@ -771,14 +961,23 @@ def register_toolbar() -> bool:
 
 
 def unregister_menu() -> bool:
-    """Снять регистрацию UI (подменю + toolbar)."""
+    """Снять регистрацию UI (верхнее меню, Window-подменю, toolbar)."""
     ok = True
     try:
         menus = unreal.ToolMenus.get()
-        menus.remove_menu_section(_WINDOW_MENU + ".PROKLADKA", _SECTION_NAME)
+        for menu_name in (
+            "LevelEditor.MainMenu",
+            "LevelEditor.MainMenu.PROKLADKA",
+            _WINDOW_MENU,
+            _WINDOW_MENU + ".PROKLADKA",
+        ):
+            try:
+                menus.remove_section(menu_name, _SECTION_NAME)
+            except Exception:
+                pass
         for menu_name in _TOOLBAR_CANDIDATES:
             try:
-                menus.remove_menu_section(menu_name, "ProkladkaToolbarSection")
+                menus.remove_section(menu_name, "ProkladkaToolbarSection")
             except Exception:
                 pass
         menus.refresh_all_widgets()
@@ -793,8 +992,8 @@ def unregister_menu() -> bool:
 # ════════════════════════════════════════════════════════════════════════════
 
 def run_import_dialog() -> None:
-    """Полный flow: popup FBX → popup type → import. Главная точка входа."""
-    fbx_path = _pick_fbx_dialog()
+    """Полный flow: выбор FBX (Win32-диалог) → import → отчёт."""
+    fbx_path = pick_fbx_file("PROKLADKA — выберите FBX")
     if not fbx_path:
         return
 
@@ -813,7 +1012,7 @@ def _report_result(result: dict) -> None:
         for err in result["errors"][:5]:
             msg += "  • " + str(err) + "\n"
         try:
-            unreal.EditorDialog.show_message("PROKLADKA", msg, "OK")
+            unreal.EditorDialog.show_message("PROKLADKA", msg, unreal.AppMsgType.OK)
         except Exception:
             pass
         unreal.log_error(msg)
@@ -825,7 +1024,7 @@ def _report_result(result: dict) -> None:
         for p in final[:10]:
             msg += "  • " + p + "\n"
         try:
-            unreal.EditorDialog.show_message("PROKLADKA", msg, "OK")
+            unreal.EditorDialog.show_message("PROKLADKA", msg, unreal.AppMsgType.OK)
         except Exception:
             pass
         unreal.log("[PROKLADKA] " + msg.replace("\n", " | "))

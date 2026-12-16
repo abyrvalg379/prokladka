@@ -3,6 +3,32 @@
 Все заметные изменения PROKLADKA документируются здесь.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.12.0] — 2026-12-16 (чистый экспорт в UE и фиксация панелей)
+
+### Added
+- **UE: панель PROKLADKA** — дерево EUW строится из Python (`add_source_widget`),
+  компактный шрифт 9/12 Regular, авто-ребинд после смены уровня (Slate-watcher)
+- **UE: меню PROKLADKA** в главной строке редактора + Window → PROKLADKA;
+  выбор FBX через нативный диалог Windows (`GetOpenFileNameW`, ctypes)
+- **UE: масштаб импорта по создателю FBX** — Blender: ×`import_scale` (дефолт 100),
+  Maya/FBX SDK: ÷100 (метры FBX = сантиметры UE без двойного масштаба)
+- **Дефолтная геометрия окна панели** (UE и Maya) — панель открывается в зафиксированной
+  позиции и размере; после открытия окно можно двигать вручную
+
+### Fixed
+- **Maya: пустые меши ломали импорт в UE** — при экспорте FBX объекты с 0 полигонов
+  пропускаются с предупреждением (в UE больше нет битого StaticMesh `frame_1`
+  и Asset Check-ошибок «no LOD0 Source Model mesh»)
+- **Maya: smoothing groups** — включена выгрузка `FBXExportSmoothingGroups -v true`,
+  предупреждения UE «No smoothing group information was found» ушли
+- **UE: повторный импорт заменяет существующие ассеты** — `_replace_existing_asset`:
+  старый ассет уходит в `__preimport`, новый встаёт на его имя, акторы уровня
+  переподключаются на новый меш, временный ассет удаляется (без дублей)
+- **UE: привязки кнопок панели не слетают после импорта** — Python-обёртки делегатов
+  удерживаются в `_delegate_refs` (GC больше не собирает callable)
+- **Maya: панель после reload модуля** — `launch()` закрывает осиротевшие окна
+  `BridgePanelV7` от прежних загрузок
+
 ## [1.11.1] — 2026-12-08 (Maya shelf guard)
 
 ### Fixed

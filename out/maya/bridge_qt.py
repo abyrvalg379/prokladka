@@ -447,6 +447,55 @@ def set_color_space_for_normal_maps():
 
 # ── FBX Export/Import ───────────────────────────────────────────────────────
 
+def _drop_empty_meshes_from_selection():
+    """Снять выделение с пустых мешей (0 полигонов) перед экспортом в FBX.
+
+    Такой меш UE импортировать не может (Bad MeshDescription, «no LOD0 Source
+    Model mesh»): сыплются ошибки Interchange и падает Asset Check при сохранении.
+    Возвращает исходное выделение для восстановления после экспорта.
+    """
+    sel = cmds.ls(selection=True, long=True) or []
+    if not sel:
+        return sel
+    candidates = list(cmds.ls(sel, long=True) or [])
+    try:
+        candidates += cmds.listRelatives(sel, allDescendents=True, fullPath=True) or []
+    except Exception:
+        pass
+    shapes = cmds.ls(candidates, type="mesh", long=True) or []
+    empty = []
+    for shp in shapes:
+        try:
+            faces = cmds.polyEvaluate(shp, face=True)
+        except Exception:
+            continue
+        if not faces or int(faces) <= 0:
+            tr = (cmds.listRelatives(shp, parent=True, fullPath=True) or [None])[0]
+            if tr:
+                empty.append(tr)
+    if not empty:
+        return sel
+    keep = [o for o in sel if o not in empty]
+    try:
+        if keep:
+            cmds.select(keep, replace=True)
+        else:
+            cmds.select(clear=True)
+    except Exception:
+        pass
+    names = ", ".join(sorted({o.split("|")[-1] for o in empty}))
+    cmds.warning("PROKLADKA: пустые меши (0 полигонов) пропущены при экспорте: " + names)
+    return sel
+
+
+def _enable_fbx_smoothing_groups():
+    """FBX: включить экспорт Smoothing Groups (без них UE пишет Warning на каждый меш)."""
+    try:
+        mel.eval("FBXExportSmoothingGroups -v true;")
+    except Exception:
+        pass
+
+
 def export_selected_to_fbx(plain: bool = False) -> None:
     """
     Экспорт выделения в FBX.
@@ -459,11 +508,20 @@ def export_selected_to_fbx(plain: bool = False) -> None:
     folder = os.path.dirname(path)
     if not os.path.exists(folder):
         os.makedirs(folder)
+    sel_before = _drop_empty_meshes_from_selection()
     try:
         mel.eval("FBXResetExport;")
     except Exception:
         pass
-    mel.eval('FBXExport -f "{}" -s;'.format(path.replace("\\", "/")))
+    _enable_fbx_smoothing_groups()
+    try:
+        mel.eval('FBXExport -f "{}" -s;'.format(path.replace("\\", "/")))
+    finally:
+        if sel_before:
+            try:
+                cmds.select(sel_before, replace=True)
+            except Exception:
+                pass
     _append_to_recent_json(path)
     cmds.inViewMessage(amg="<hl>Exported to {}</hl>".format(path), pos="botLeft", fade=True)
 
@@ -511,11 +569,20 @@ def export_outward_to_folder() -> str:
 
     if not cmds.pluginInfo('fbxmaya', query=True, loaded=True):
         cmds.loadPlugin('fbxmaya')
+    sel_before = _drop_empty_meshes_from_selection()
     try:
         mel.eval("FBXResetExport;")
     except Exception:
         pass
-    mel.eval('FBXExport -f "{}" -s;'.format(path))
+    _enable_fbx_smoothing_groups()
+    try:
+        mel.eval('FBXExport -f "{}" -s;'.format(path))
+    finally:
+        if sel_before:
+            try:
+                cmds.select(sel_before, replace=True)
+            except Exception:
+                pass
 
     size = os.path.getsize(path) // 1024 if os.path.exists(path) else 0
     cmds.warning("PROKLADKA: exported outward → {} ({} KB)".format(path, size))
@@ -2004,6 +2071,47 @@ class PBRTextureAssignerDialog(QtWidgets.QDialog):
 
 _PANEL_INSTANCE = None
 
+# ── Дефолтная геометрия окна панели (зафиксировано вживую под Maya 2025) ─────
+# PANEL_WIN_POS — frame (окно вместе с заголовком), экранные координаты;
+# PANEL_WIN_SIZE — клиентский размер окна (width x height), как у QWidget.resize().
+PANEL_WIN_POS = (2133, 504)
+PANEL_WIN_SIZE = (432, 777)
+
+
+def _apply_panel_window_geometry(panel=None) -> bool:
+    """Поставить окно панели в дефолтные позицию и размер. True при успехе."""
+    p = panel if panel is not None else _PANEL_INSTANCE
+    if p is None:
+        return False
+    try:
+        w, h = int(PANEL_WIN_SIZE[0]), int(PANEL_WIN_SIZE[1])
+        x, y = int(PANEL_WIN_POS[0]), int(PANEL_WIN_POS[1])
+        if p.width() != w or p.height() != h:
+            p.resize(w, h)
+        if p.pos().x() != x or p.pos().y() != y:
+            p.move(x, y)
+        return True
+    except Exception:
+        return False
+
+
+def _orphan_panel_windows():
+    """Видимые top-level панели BridgePanelV7 от прежних загрузок модуля (после reload)."""
+    found = []
+    try:
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            for w in app.topLevelWidgets():
+                try:
+                    if w.objectName() == "BridgePanelV7" and w is not _PANEL_INSTANCE:
+                        found.append(w)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return found
+
+
 def launch() -> "BridgePanel":
     """Открыть панель бриджа как самостоятельное окно Maya."""
     global _PANEL_INSTANCE
@@ -2014,10 +2122,21 @@ def launch() -> "BridgePanel":
         except Exception:
             pass
         _PANEL_INSTANCE = None
+    for w in _orphan_panel_windows():
+        try:
+            w.close()
+            w.deleteLater()
+        except Exception:
+            pass
     parent = _maya_main_window()
     _PANEL_INSTANCE = BridgePanel(parent=parent)
     _PANEL_INSTANCE.setWindowFlags(Qt.Window)
     _PANEL_INSTANCE.show()
+    _apply_panel_window_geometry(_PANEL_INSTANCE)
+    try:
+        QtCore.QTimer.singleShot(0, lambda: _apply_panel_window_geometry(_PANEL_INSTANCE))
+    except Exception:
+        pass
     _PANEL_INSTANCE.raise_()
     return _PANEL_INSTANCE
 
